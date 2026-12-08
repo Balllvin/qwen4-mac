@@ -1,12 +1,22 @@
-# Splash
+# qwen4-mac
 
-[![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
 
-**A local inference engine for Apple silicon, built around the model.**
+**Apple Silicon Metal 4 inference engine tuned for Qwen4-35B-A3B (`FP8` weights, `NVFP4` KV cache, `DFlash2` speculative decoding, and `16`-lane batching).**
 
-Splash runs coding agents and OpenAI or Anthropic compatible applications on
+> Based on Inco AI's [`incoai/splash`](https://github.com/incoai/splash) repository (Apache-2.0). Huge thanks to Inco AI for the original Splash Metal 4 engine, DFlash 2 architecture, and Apple Silicon kernel design.
+
+Compared to upstream `incoai/splash`, `qwen4-mac` adds:
+- Native `NVFP4` QSA KV cache (`--kv-format nvfp4`: `E2M1` + per-16 `FP8 E4M3`) and vectorized path commits.
+- Apple M5 Pro `FP8 E4M3` linear/MoE GEMM and wide-head staged optimizations (`lm_head`).
+- Lower threadgroup SRAM GDN decode kernels (`3`/`2` TGs/core), Stream-row HyperConnection norms, BF16 DFlash2 draft logits + fused residual RMS kernels, and `AddressTable`-based per-lane bindings supporting up to `16` concurrent requests (`--max-concurrent-requests 16`).
+
+Original upstream overview & usage docs follow below:
+
+---
+
+Inco AI Splash runs coding agents and OpenAI or Anthropic compatible applications on
 one Mac. It combines [DFlash 2](https://inco.ai/blog/dflash2/) speculative
 decoding, specialized Metal kernels, and automatic memory planning, with
 vision, tool calling, and a built-in chat page.
