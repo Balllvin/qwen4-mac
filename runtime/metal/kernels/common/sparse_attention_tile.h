@@ -126,13 +126,10 @@ inline void splash_sparse_gather(
       const uint token = g / GroupsPerRow;
       const uint grp = g % GroupsPerRow;
       const uint slot = token / SplashSparseBlockTokens;
-      threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage + ulong(token) * D + grp * 16);
+      threadgroup uint4 *dst = reinterpret_cast<threadgroup uint4 *>(stage + ulong(token) * D + grp * 16);
       if (entries[slot] == SplashSparseNoEntry) {
-        const bfloat4 zero_bf = bfloat4(bfloat(0.0f));
-        dst[0] = zero_bf;
-        dst[1] = zero_bf;
-        dst[2] = zero_bf;
-        dst[3] = zero_bf;
+        dst[0] = uint4(0);
+        dst[1] = uint4(0);
       } else {
         const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
                                 token % SplashSparseBlockTokens;
@@ -145,10 +142,12 @@ inline void splash_sparse_gather(
         const uint2 packed = reinterpret_cast<device const uint2 *>(data_row)[0];
         const uint w0 = packed.x;
         const uint w1 = packed.y;
-        dst[0] = bfloat4(half4(kSplashNvfp4PairX256[w0 & 0xFFu], kSplashNvfp4PairX256[(w0 >> 8) & 0xFFu]) * s);
-        dst[1] = bfloat4(half4(kSplashNvfp4PairX256[(w0 >> 16) & 0xFFu], kSplashNvfp4PairX256[w0 >> 24]) * s);
-        dst[2] = bfloat4(half4(kSplashNvfp4PairX256[w1 & 0xFFu], kSplashNvfp4PairX256[(w1 >> 8) & 0xFFu]) * s);
-        dst[3] = bfloat4(half4(kSplashNvfp4PairX256[(w1 >> 16) & 0xFFu], kSplashNvfp4PairX256[w1 >> 24]) * s);
+        const bfloat4 d0 = bfloat4(half4(kSplashNvfp4PairX256[w0 & 0xFFu], kSplashNvfp4PairX256[(w0 >> 8) & 0xFFu]) * s);
+        const bfloat4 d1 = bfloat4(half4(kSplashNvfp4PairX256[(w0 >> 16) & 0xFFu], kSplashNvfp4PairX256[w0 >> 24]) * s);
+        const bfloat4 d2 = bfloat4(half4(kSplashNvfp4PairX256[w1 & 0xFFu], kSplashNvfp4PairX256[(w1 >> 8) & 0xFFu]) * s);
+        const bfloat4 d3 = bfloat4(half4(kSplashNvfp4PairX256[(w1 >> 16) & 0xFFu], kSplashNvfp4PairX256[w1 >> 24]) * s);
+        dst[0] = uint4(as_type<uint2>(d0), as_type<uint2>(d1));
+        dst[1] = uint4(as_type<uint2>(d2), as_type<uint2>(d3));
       }
     }
     return;
@@ -214,12 +213,22 @@ inline void splash_sparse_softmax_lane(
         allowed |= 1u << (slot * SplashSparseBlockTokens + t);
   }
   float score[TokensPerLane];
+  const threadgroup float4 *score_vec =
+      reinterpret_cast<threadgroup const float4 *>(scores + fused_row * Tokens + column);
+  const float4 sv0 = score_vec[0];
+  const float4 sv1 = score_vec[1];
+  float4 ks0 = float4(1.0f), ks1 = float4(1.0f);
+  if constexpr (Quantized) {
+    const threadgroup float4 *kscale_vec = reinterpret_cast<threadgroup const float4 *>(key_scales + column);
+    ks0 = kscale_vec[0];
+    ks1 = kscale_vec[1];
+  }
 #pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float value = scores[fused_row * Tokens + column + j];
-    if constexpr (Quantized)
-      value *= key_scales[column + j];
-    score[j] = (allowed >> j) & 1u ? value * Scale : -INFINITY;
+  for (uint j = 0; j < 4; ++j) {
+    const float v0 = Quantized ? sv0[j] * ks0[j] : sv0[j];
+    const float v1 = Quantized ? sv1[j] * ks1[j] : sv1[j];
+    score[j] = (allowed >> j) & 1u ? v0 * Scale : -INFINITY;
+    score[4 + j] = (allowed >> (4 + j)) & 1u ? v1 * Scale : -INFINITY;
   }
   float local_max = -INFINITY;
 #pragma unroll
@@ -250,13 +259,20 @@ inline void splash_sparse_softmax_lane(
     if (scale != 1.0f)
       atomic_store_explicit(rescale, 1u, memory_order_relaxed);
   }
+  if constexpr (Quantized) {
+    const threadgroup float4 *vscale_vec = reinterpret_cast<threadgroup const float4 *>(value_scales + column);
+    const float4 vs0 = vscale_vec[0];
+    const float4 vs1 = vscale_vec[1];
 #pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float weighted = probability[j];
-    if constexpr (Quantized)
-      weighted = (allowed >> j) & 1u ? weighted * value_scales[column + j] : 0.0f;
-    probabilities[fused_row * Tokens + column + j] = bfloat(weighted);
+    for (uint j = 0; j < 4; ++j) {
+      probability[j] = (allowed >> j) & 1u ? probability[j] * vs0[j] : 0.0f;
+      probability[4 + j] = (allowed >> (4 + j)) & 1u ? probability[4 + j] * vs1[j] : 0.0f;
+    }
   }
+  const bfloat4 p0 = bfloat4(bfloat(probability[0]), bfloat(probability[1]), bfloat(probability[2]), bfloat(probability[3]));
+  const bfloat4 p1 = bfloat4(bfloat(probability[4]), bfloat(probability[5]), bfloat(probability[6]), bfloat(probability[7]));
+  reinterpret_cast<threadgroup uint4 *>(probabilities + fused_row * Tokens + column)[0] =
+      uint4(as_type<uint2>(p0), as_type<uint2>(p1));
 }
 
 // One tile over its split's run of its block list (`list`, `count` entries),
