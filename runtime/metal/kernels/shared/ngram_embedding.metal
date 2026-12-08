@@ -21,6 +21,10 @@ using namespace metal;
 // streams) and their per-stream normalization (bf16), which the dilated
 // convolution reads.
 constant constexpr float kNgramScoreFloor = 1e-6f;
+constant constexpr uint kNgramGateCached = 12;
+
+// Vectorized per-(row, stream) gate when rows < 20 (fills all 20 GPU cores at B1/B2),
+// or 1 TG per row when rows >= 20 (reuses v across streams without 4x redundant reads).
 kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
                                  device const bfloat *value [[buffer(1)]],
                                  device const float *streams [[buffer(2)]],
@@ -30,57 +34,265 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
                                  device float *gated [[buffer(6)]],
                                  device bfloat *convolution_input [[buffer(7)]],
                                  constant NgramEmbeddingParams &p [[buffer(8)]],
-                                 uint row [[threadgroup_position_in_grid]],
+                                 uint2 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kSimdgroups * kStreams];
+  const uint row = group.x;
   if (row >= p.rows) return;
   const uint width = p.streams * p.hidden;
+  if (p.rows < 20) {
+    threadgroup float scratch_kqv[kSimdgroups * 3];
+    threadgroup float scratch_dot[kSimdgroups];
+    const uint s = group.y;
+    if (s >= p.streams) return;
+    const uint stream_off = s * p.hidden;
+    device const bfloat *k = key + ulong(row) * width + stream_off;
+    device const float *x = streams + ulong(row) * width + stream_off;
+    device const bfloat *v = value + ulong(row) * p.hidden;
+    const bool vec4 = (p.hidden & 3u) == 0u;
+    const bool cached_vec4 = vec4 && p.hidden <= (kNgramGateCached / 4u) * 4u * kRowThreads;
+    if (cached_vec4) {
+      constexpr uint kVecCached = kNgramGateCached / 4u;
+      bfloat4 kv4[kVecCached], vv4[kVecCached];
+      float4 qv4[kVecCached];
+      float key_sum = 0.0f, query_sum = 0.0f, value_sum = 0.0f;
+      uint idx = 0;
+      for (uint d = tid * 4; d < p.hidden; d += kRowThreads * 4, ++idx) {
+        const bfloat4 kb = *reinterpret_cast<device const bfloat4 *>(k + d);
+        const bfloat4 vb = *reinterpret_cast<device const bfloat4 *>(v + d);
+        const float4 qf = *reinterpret_cast<device const float4 *>(x + d);
+        kv4[idx] = kb;
+        vv4[idx] = vb;
+        qv4[idx] = qf;
+        const float4 kf = float4(kb), vf = float4(vb);
+        key_sum += dot(kf, kf);
+        query_sum += dot(qf, qf);
+        value_sum += dot(vf, vf);
+      }
+      const float sg_k = simd_sum(key_sum);
+      const float sg_q = simd_sum(query_sum);
+      const float sg_v = simd_sum(value_sum);
+      if (lane == 0) {
+        scratch_kqv[sg * 3 + 0] = sg_k;
+        scratch_kqv[sg * 3 + 1] = sg_q;
+        scratch_kqv[sg * 3 + 2] = sg_v;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float total_k = 0.0f, total_q = 0.0f, total_v = 0.0f;
+      for (uint g = 0; g < kSimdgroups; ++g) {
+        total_k += scratch_kqv[g * 3 + 0];
+        total_q += scratch_kqv[g * 3 + 1];
+        total_v += scratch_kqv[g * 3 + 2];
+      }
+      const float ks = rsqrt(total_k / p.hidden + kRmsEpsilon);
+      const float qs = rsqrt(total_q / p.hidden + kRmsEpsilon);
+      float dsum = 0.0f;
+      idx = 0;
+      for (uint d = tid * 4; d < p.hidden; d += kRowThreads * 4, ++idx) {
+        const uint c = stream_off + d;
+        const float4 kf = float4(kv4[idx]) * ks * *reinterpret_cast<device const float4 *>(key_norm + c);
+        const float4 qf = qv4[idx] * qs * *reinterpret_cast<device const float4 *>(query_norm + c);
+        dsum += dot(kf, qf);
+      }
+      const float sg_dot = simd_sum(dsum);
+      if (lane == 0) scratch_dot[sg] = sg_dot;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float total_dot = 0.0f;
+      for (uint g = 0; g < kSimdgroups; ++g) total_dot += scratch_dot[g];
+      const float score = total_dot / sqrt(float(p.hidden));
+      const float gate = splash_sigmoid(sign(score) * sqrt(max(abs(score), kNgramScoreFloor)));
+      const float cs = rsqrt(gate * gate * total_v / p.hidden + kRmsEpsilon);
+      device float *g = gated + ulong(row) * width + stream_off;
+      device bfloat *out = convolution_input + ulong(row) * width + stream_off;
+      idx = 0;
+      for (uint d = tid * 4; d < p.hidden; d += kRowThreads * 4, ++idx) {
+        const uint c = stream_off + d;
+        const float4 gv = float4(vv4[idx]) * gate;
+        *reinterpret_cast<device float4 *>(g + d) = gv;
+        *reinterpret_cast<device bfloat4 *>(out + d) =
+            bfloat4(gv * cs * *reinterpret_cast<device const float4 *>(convolution_norm + c));
+      }
+      return;
+    }
+    const bool cached = p.hidden <= kNgramGateCached * kRowThreads;
+    bfloat kv[kNgramGateCached], vv[kNgramGateCached];
+    float qv[kNgramGateCached];
+    float key_sum = 0.0f, query_sum = 0.0f, value_sum = 0.0f;
+    uint idx = 0;
+    for (uint d = tid; d < p.hidden; d += kRowThreads, ++idx) {
+      const bfloat kb = k[d], vb = v[d];
+      const float kf = float(kb), qf = x[d], vf = float(vb);
+      if (cached) {
+        kv[idx] = kb;
+        qv[idx] = qf;
+        vv[idx] = vb;
+      }
+      key_sum += kf * kf;
+      query_sum += qf * qf;
+      value_sum += vf * vf;
+    }
+    const float sg_k = simd_sum(key_sum);
+    const float sg_q = simd_sum(query_sum);
+    const float sg_v = simd_sum(value_sum);
+    if (lane == 0) {
+      scratch_kqv[sg * 3 + 0] = sg_k;
+      scratch_kqv[sg * 3 + 1] = sg_q;
+      scratch_kqv[sg * 3 + 2] = sg_v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_k = 0.0f, total_q = 0.0f, total_v = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) {
+      total_k += scratch_kqv[g * 3 + 0];
+      total_q += scratch_kqv[g * 3 + 1];
+      total_v += scratch_kqv[g * 3 + 2];
+    }
+    const float ks = rsqrt(total_k / p.hidden + kRmsEpsilon);
+    const float qs = rsqrt(total_q / p.hidden + kRmsEpsilon);
+    float dot = 0.0f;
+    idx = 0;
+    for (uint d = tid; d < p.hidden; d += kRowThreads, ++idx) {
+      const uint c = stream_off + d;
+      const float kf = cached ? float(kv[idx]) : float(k[d]);
+      const float qf = cached ? qv[idx] : x[d];
+      dot += (kf * ks * key_norm[c]) * (qf * qs * query_norm[c]);
+    }
+    const float sg_dot = simd_sum(dot);
+    if (lane == 0) scratch_dot[sg] = sg_dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_dot = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total_dot += scratch_dot[g];
+    const float score = total_dot / sqrt(float(p.hidden));
+    const float gate = splash_sigmoid(sign(score) * sqrt(max(abs(score), kNgramScoreFloor)));
+    const float cs = rsqrt(gate * gate * total_v / p.hidden + kRmsEpsilon);
+    device float *g = gated + ulong(row) * width + stream_off;
+    device bfloat *out = convolution_input + ulong(row) * width + stream_off;
+    idx = 0;
+    for (uint d = tid; d < p.hidden; d += kRowThreads, ++idx) {
+      const uint c = stream_off + d;
+      const float gv = (cached ? float(vv[idx]) : float(v[d])) * gate;
+      g[d] = gv;
+      out[d] = bfloat(gv * cs * convolution_norm[c]);
+    }
+    return;
+  }
+
+  threadgroup float scratch_kqv[kSimdgroups * (2 * kStreams + 1)];
+  threadgroup float scratch_dots[kSimdgroups * kStreams];
   device const bfloat *k = key + ulong(row) * width;
   device const float *x = streams + ulong(row) * width;
   device const bfloat *v = value + ulong(row) * p.hidden;
-  float key_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f}, query_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint s = 0; s < p.streams; ++s)
-    for (uint d = tid; d < p.hidden; d += kRowThreads) {
-      const float kv = float(k[s * p.hidden + d]), qv = x[s * p.hidden + d];
-      key_sums[s] += kv * kv;
-      query_sums[s] += qv * qv;
+  float key_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float query_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float value_sum = 0.0f;
+  const bool vec4 = (p.hidden & 3u) == 0u;
+  if (vec4) {
+    for (uint d = tid * 4; d < p.hidden; d += kRowThreads * 4) {
+      const float4 vf = float4(*reinterpret_cast<device const bfloat4 *>(v + d));
+      value_sum += dot(vf, vf);
+      for (uint s = 0; s < p.streams; ++s) {
+        const uint c = s * p.hidden + d;
+        const float4 kf = float4(*reinterpret_cast<device const bfloat4 *>(k + c));
+        const float4 qf = *reinterpret_cast<device const float4 *>(x + c);
+        key_sums[s] += dot(kf, kf);
+        query_sums[s] += dot(qf, qf);
+      }
     }
-  reduce_streams(key_sums, p.streams, scratch, lane, sg);
-  reduce_streams(query_sums, p.streams, scratch, lane, sg);
-  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint s = 0; s < p.streams; ++s) {
-    const float ks = rsqrt(key_sums[s] / p.hidden + kRmsEpsilon);
-    const float qs = rsqrt(query_sums[s] / p.hidden + kRmsEpsilon);
+  } else {
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
-      const uint c = s * p.hidden + d;
-      dots[s] += (float(k[c]) * ks * key_norm[c]) * (x[c] * qs * query_norm[c]);
+      const float vf = float(v[d]);
+      value_sum += vf * vf;
+      for (uint s = 0; s < p.streams; ++s) {
+        const uint c = s * p.hidden + d;
+        const float kv = float(k[c]), qv = x[c];
+        key_sums[s] += kv * kv;
+        query_sums[s] += qv * qv;
+      }
     }
   }
-  reduce_streams(dots, p.streams, scratch, lane, sg);
+  for (uint s = 0; s < p.streams; ++s) {
+    const float sk = simd_sum(key_sums[s]);
+    const float sq = simd_sum(query_sums[s]);
+    if (lane == 0) {
+      scratch_kqv[sg * (2 * kStreams + 1) + s] = sk;
+      scratch_kqv[sg * (2 * kStreams + 1) + kStreams + s] = sq;
+    }
+  }
+  const float sv = simd_sum(value_sum);
+  if (lane == 0) scratch_kqv[sg * (2 * kStreams + 1) + 2 * kStreams] = sv;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ks[kStreams], qs[kStreams];
+  for (uint s = 0; s < p.streams; ++s) {
+    float tk = 0.0f, tq = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) {
+      tk += scratch_kqv[g * (2 * kStreams + 1) + s];
+      tq += scratch_kqv[g * (2 * kStreams + 1) + kStreams + s];
+    }
+    ks[s] = rsqrt(tk / p.hidden + kRmsEpsilon);
+    qs[s] = rsqrt(tq / p.hidden + kRmsEpsilon);
+  }
+  float total_v = 0.0f;
+  for (uint g = 0; g < kSimdgroups; ++g) total_v += scratch_kqv[g * (2 * kStreams + 1) + 2 * kStreams];
+
+  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (vec4) {
+    for (uint s = 0; s < p.streams; ++s) {
+      const float kss = ks[s], qss = qs[s];
+      for (uint d = tid * 4; d < p.hidden; d += kRowThreads * 4) {
+        const uint c = s * p.hidden + d;
+        const float4 kf = float4(*reinterpret_cast<device const bfloat4 *>(k + c)) * kss *
+                          *reinterpret_cast<device const float4 *>(key_norm + c);
+        const float4 qf = *reinterpret_cast<device const float4 *>(x + c) * qss *
+                          *reinterpret_cast<device const float4 *>(query_norm + c);
+        dots[s] += dot(kf, qf);
+      }
+    }
+  } else {
+    for (uint s = 0; s < p.streams; ++s) {
+      const float kss = ks[s], qss = qs[s];
+      for (uint d = tid; d < p.hidden; d += kRowThreads) {
+        const uint c = s * p.hidden + d;
+        dots[s] += (float(k[c]) * kss * key_norm[c]) * (x[c] * qss * query_norm[c]);
+      }
+    }
+  }
+  for (uint s = 0; s < p.streams; ++s) {
+    const float sd = simd_sum(dots[s]);
+    if (lane == 0) scratch_dots[sg * kStreams + s] = sd;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float gate[kStreams];
   for (uint s = 0; s < p.streams; ++s) {
-    const float score = dots[s] / sqrt(float(p.hidden));
+    float td = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) td += scratch_dots[g * kStreams + s];
+    const float score = td / sqrt(float(p.hidden));
     gate[s] = splash_sigmoid(sign(score) * sqrt(max(abs(score), kNgramScoreFloor)));
   }
-  // The gated values' norms: every stream holds the value times one gate.
-  float value_sum = 0.0f;
-  for (uint d = tid; d < p.hidden; d += kRowThreads) {
-    const float vv = float(v[d]);
-    value_sum += vv * vv;
-  }
-  float value_sums[kStreams] = {value_sum, 0.0f, 0.0f, 0.0f};
-  reduce_streams(value_sums, 1, scratch, lane, sg);
   device float *g = gated + ulong(row) * width;
   device bfloat *out = convolution_input + ulong(row) * width;
-  for (uint s = 0; s < p.streams; ++s) {
-    const float cs = rsqrt(gate[s] * gate[s] * value_sums[0] / p.hidden + kRmsEpsilon);
+  float cs[kStreams];
+  for (uint s = 0; s < p.streams; ++s)
+    cs[s] = rsqrt(gate[s] * gate[s] * total_v / p.hidden + kRmsEpsilon);
+  if (vec4) {
+    for (uint d = tid * 4; d < p.hidden; d += kRowThreads * 4) {
+      const float4 vf = float4(*reinterpret_cast<device const bfloat4 *>(v + d));
+      for (uint s = 0; s < p.streams; ++s) {
+        const uint c = s * p.hidden + d;
+        const float4 gv = vf * gate[s];
+        *reinterpret_cast<device float4 *>(g + c) = gv;
+        *reinterpret_cast<device bfloat4 *>(out + c) =
+            bfloat4(gv * cs[s] * *reinterpret_cast<device const float4 *>(convolution_norm + c));
+      }
+    }
+  } else {
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
-      const uint c = s * p.hidden + d;
-      const float gv = float(v[d]) * gate[s];
-      g[c] = gv;
-      out[c] = bfloat(gv * cs * convolution_norm[c]);
+      const float vf = float(v[d]);
+      for (uint s = 0; s < p.streams; ++s) {
+        const uint c = s * p.hidden + d;
+        const float gv = vf * gate[s];
+        g[c] = gv;
+        out[c] = bfloat(gv * cs[s] * convolution_norm[c]);
+      }
     }
   }
 }
@@ -107,34 +319,84 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
                                  uint3 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   const uint width = p.streams * p.hidden;
-  const uint c = group.y * kRowThreads + tid, row = group.x, s = group.z;
+  const uint c = (group.y * NGRAM_EMBEDDING_CONV_THREADS + tid) * 4;
+  const uint row = group.x, s = group.z;
   if (c >= width || s >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
   const SplashLaneRows rows = layout[s];
   if (ulong(rows.first) + rows.rows > p.rows) return;
   device const bfloat *sequence = input + ulong(rows.first) * width;
   device const bfloat *history_in = lane_address<const bfloat>(history_tables, s);
   const int history = int((p.taps - 1) * p.dilation);
-  const auto at = [&](int t) -> float {
-    return t >= 0 ? float(sequence[ulong(t) * width + c]) : float(history_in[ulong(history + t) * width + c]);
-  };
-  if (row < rows.rows) {
-    // The row's path and depth: a prompt's rows are a chain.
-    const uint packed = rows.first + row;
-    const uint path = p.tree ? tree[packed].ancestors : 0u;
-    const int depth = p.tree ? int(tree[packed].depth) : int(row);
-    float sum = 0.0f;
-    for (uint k = 0; k < p.taps; ++k) {
-      const int back = depth - int((p.taps - 1 - k) * p.dilation);
-      sum += taps[ulong(c) * p.taps + k] * at(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back);
+  if (c + 3 < width && (width & 3u) == 0u) {
+    const auto at4 = [&](int t) -> float4 {
+      device const bfloat *src = t >= 0 ? sequence + ulong(t) * width + c
+                                        : history_in + ulong(history + t) * width + c;
+      return float4(*reinterpret_cast<device const bfloat4 *>(src));
+    };
+    if (row < rows.rows) {
+      const uint packed = rows.first + row;
+      const uint path = p.tree ? tree[packed].ancestors : 0u;
+      const int depth = p.tree ? int(tree[packed].depth) : int(row);
+      float4 sum = 0.0f;
+      if (p.taps == 4) {
+        const float4 w0 = *reinterpret_cast<device const float4 *>(taps + ulong(c + 0) * 4);
+        const float4 w1 = *reinterpret_cast<device const float4 *>(taps + ulong(c + 1) * 4);
+        const float4 w2 = *reinterpret_cast<device const float4 *>(taps + ulong(c + 2) * 4);
+        const float4 w3 = *reinterpret_cast<device const float4 *>(taps + ulong(c + 3) * 4);
+        const float4 wt[4] = {
+            float4(w0.x, w1.x, w2.x, w3.x),
+            float4(w0.y, w1.y, w2.y, w3.y),
+            float4(w0.z, w1.z, w2.z, w3.z),
+            float4(w0.w, w1.w, w2.w, w3.w),
+        };
+        for (uint k = 0; k < 4; ++k) {
+          const int back = depth - int((3 - k) * p.dilation);
+          sum += wt[k] * at4(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back);
+        }
+      } else {
+        for (uint k = 0; k < p.taps; ++k) {
+          const int back = depth - int((p.taps - 1 - k) * p.dilation);
+          const float4 w(taps[ulong(c + 0) * p.taps + k], taps[ulong(c + 1) * p.taps + k],
+                         taps[ulong(c + 2) * p.taps + k], taps[ulong(c + 3) * p.taps + k]);
+          sum += w * at4(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back);
+        }
+      }
+      const ulong i = ulong(packed) * width + c;
+      const float4 g4 = *reinterpret_cast<device const float4 *>(gated + i);
+      const float4 silu4(splash_silu(sum.x), splash_silu(sum.y), splash_silu(sum.z), splash_silu(sum.w));
+      *reinterpret_cast<device float4 *>(streams + i) += g4 + silu4;
+    } else if (p.write_history && row - rows.rows < uint(history)) {
+      const int j = int(row - rows.rows);
+      const int src_t = int(rows.rows) - history + j;
+      device bfloat *history_out = lane_address<bfloat>(history_tables, p.sequences + s);
+      device const bfloat *src = src_t >= 0 ? sequence + ulong(src_t) * width + c
+                                            : history_in + ulong(history + src_t) * width + c;
+      *reinterpret_cast<device bfloat4 *>(history_out + ulong(j) * width + c) =
+          *reinterpret_cast<device const bfloat4 *>(src);
     }
-    const ulong i = ulong(packed) * width + c;
-    streams[i] += gated[i] + splash_silu(sum);
-  } else if (p.write_history && row - rows.rows < uint(history)) {
-    // Rows past the sequence's write its history: row rows + j holds row
-    // rows - history + j.
-    const int j = int(row - rows.rows);
-    device bfloat *history_out = lane_address<bfloat>(history_tables, p.sequences + s);
-    history_out[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));
+    return;
+  }
+  const auto at = [&](int t, uint ch) -> float {
+    return t >= 0 ? float(sequence[ulong(t) * width + ch]) : float(history_in[ulong(history + t) * width + ch]);
+  };
+  for (uint ch = c; ch < min(c + 4, width); ++ch) {
+    if (row < rows.rows) {
+      const uint packed = rows.first + row;
+      const uint path = p.tree ? tree[packed].ancestors : 0u;
+      const int depth = p.tree ? int(tree[packed].depth) : int(row);
+      float sum = 0.0f;
+      for (uint k = 0; k < p.taps; ++k) {
+        const int back = depth - int((p.taps - 1 - k) * p.dilation);
+        sum += taps[ulong(ch) * p.taps + k] *
+               at(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back, ch);
+      }
+      const ulong i = ulong(packed) * width + ch;
+      streams[i] += gated[i] + splash_silu(sum);
+    } else if (p.write_history && row - rows.rows < uint(history)) {
+      const int j = int(row - rows.rows);
+      device bfloat *history_out = lane_address<bfloat>(history_tables, p.sequences + s);
+      history_out[ulong(j) * width + ch] = bfloat(at(int(rows.rows) - history + j, ch));
+    }
   }
 }
 
@@ -177,6 +439,37 @@ kernel void ngram_embedding_history(device const bfloat *input [[buffer(0)]],
 // rows alone, the history the commit writes where the lane retained exactly
 // those, and a path of fewer leaves its history_out as it was. A lane whose
 // rows run past the step's writes nothing.
+inline void ngram_history_all_rows(device const bfloat *input, device const bfloat *history_in,
+                                   device bfloat *history_out, constant NgramEmbeddingParams &p, uint rows,
+                                   uint path, uint y_group, uint tid) {
+  const uint width = p.streams * p.hidden;
+  const uint history = (p.taps - 1) * p.dilation;
+  const uint c = (y_group * kRowThreads + tid) * 4;
+  if (c >= width) return;
+  if (c + 3 < width && (width & 3u) == 0u) {
+    for (uint j = 0; j < history; ++j) {
+      const int source = int(rows) - int(history) + int(j);
+      device const bfloat *src =
+          source < 0 ? history_in + ulong(int(history) + source) * width + c
+                     : input + ulong(path ? splash_path_row(path, uint(source)) : uint(source)) * width + c;
+      *reinterpret_cast<device bfloat4 *>(history_out + ulong(j) * width + c) =
+          *reinterpret_cast<device const bfloat4 *>(src);
+    }
+    return;
+  }
+  for (uint ch = c; ch < min(c + 4, width); ++ch) {
+    for (uint j = 0; j < history; ++j) {
+      const int source = int(rows) - int(history) + int(j);
+      if (source < 0) {
+        history_out[ulong(j) * width + ch] = history_in[ulong(int(history) + source) * width + ch];
+      } else {
+        const uint row = path ? splash_path_row(path, uint(source)) : uint(source);
+        history_out[ulong(j) * width + ch] = input[ulong(row) * width + ch];
+      }
+    }
+  }
+}
+
 kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
                                    device const uint *paths [[buffer(1)]],
                                    device const SplashLaneRows *layout [[buffer(2)]],
@@ -191,10 +484,10 @@ kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
   const uint path = paths[lane], retained = popcount(path);
   const uint taken = p.fold_rows ? p.fold_rows : retained;
   if (taken > retained) return;
-  ngram_history_rows(input + ulong(rows.first) * p.streams * p.hidden,
-                     lane_address<const bfloat>(history_tables, lane),
-                     lane_address<bfloat>(history_tables, p.sequences + lane), p,
-                     taken, path, group.xy, tid);
+  ngram_history_all_rows(input + ulong(rows.first) * p.streams * p.hidden,
+                         lane_address<const bfloat>(history_tables, lane),
+                         lane_address<bfloat>(history_tables, p.sequences + lane), p,
+                         taken, path, group.y, tid);
 }
 
 // The table rows of each lane's rows of a verify step (model/Qwen4Steps.cpp
@@ -212,42 +505,43 @@ kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  device const uint *before [[buffer(3)]],
                                  device uint *indices [[buffer(4)]],
                                  constant NgramHashParams &p [[buffer(5)]],
-                                 uint index [[thread_position_in_grid]]) {
+                                 uint index [[threadgroup_position_in_grid]],
+                                 uint sg_lane [[thread_index_in_simdgroup]]) {
+  static_assert(NGRAM_EMBEDDING_MAXIMUM_HEADS <= 32, "every head fits in one simdgroup");
   if (index >= p.rows) return;
-  uint lane = 0;
-  for (uint l = 1; l < min(p.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH)); ++l)
-    lane = index >= lane_rows[l].first ? l : lane;
-  // The row hashed; the difference wraps for a row before lane 0's.
-  uint at = index;
-  if (index - lane_rows[lane].first >= lane_rows[lane].rows) {
-    lane = 0;
-    at = lane_rows[0].first;
-  }
-  const uint first = lane_rows[lane].first;
-  // The row's token, then the ngram - 1 tokens before it: its parents' up to
-  // the anchor, then those before the lane's first row; EOS from a cut on.
-  ulong context[NGRAM_EMBEDDING_MAXIMUM_NGRAM] = {tokens[at]};
-  bool cut = false;
-  uint row = at - first;
-  const uint depth = tree[at].depth;
-  for (uint back = 1; back < p.ngram; ++back) {
-    uint previous;
-    if (back <= depth) {
-      row = tree[first + row].parent;
-      previous = tokens[first + row];
-    } else {
-      previous = before[lane * (p.ngram - 1) + (back - depth - 1)];
+  uint ctx[NGRAM_EMBEDDING_MAXIMUM_NGRAM];
+  if (sg_lane == 0) {
+    uint lane = 0;
+    for (uint l = 1; l < min(p.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH)); ++l)
+      lane = index >= lane_rows[l].first ? l : lane;
+    uint at = index;
+    if (index - lane_rows[lane].first >= lane_rows[lane].rows) {
+      lane = 0;
+      at = lane_rows[0].first;
     }
-    cut = cut || previous == NGRAM_EMBEDDING_NONE || previous == p.eos;
-    context[back] = cut ? p.eos : previous;
+    const uint first = lane_rows[lane].first;
+    ctx[0] = tokens[at];
+    bool cut = false;
+    uint row = at - first;
+    const uint depth = tree[at].depth;
+    for (uint back = 1; back < p.ngram; ++back) {
+      uint previous;
+      if (back <= depth) {
+        row = tree[first + row].parent;
+        previous = tokens[first + row];
+      } else {
+        previous = before[lane * (p.ngram - 1) + (back - depth - 1)];
+      }
+      cut = cut || previous == NGRAM_EMBEDDING_NONE || previous == p.eos;
+      ctx[back] = cut ? p.eos : previous;
+    }
   }
+  for (uint back = 0; back < p.ngram; ++back) ctx[back] = simd_broadcast(ctx[back], 0);
   const uint heads = (p.ngram - 1) * p.heads_per_ngram;
-  for (uint gram = 2; gram <= p.ngram; ++gram) {
-    ulong mixed = context[0] * p.multipliers[0];
-    for (uint j = 1; j < gram; ++j) mixed ^= context[j] * p.multipliers[j];
-    for (uint g = 0; g < p.heads_per_ngram; ++g) {
-      const uint head = (gram - 2) * p.heads_per_ngram + g;
-      indices[ulong(index) * heads + head] = uint(mixed % p.vocabularies[head] + p.offsets[head]);
-    }
+  if (sg_lane < heads) {
+    const uint gram = 2 + sg_lane / p.heads_per_ngram;
+    ulong mixed = ulong(ctx[0]) * p.multipliers[0];
+    for (uint j = 1; j < gram; ++j) mixed ^= ulong(ctx[j]) * p.multipliers[j];
+    indices[ulong(index) * heads + sg_lane] = uint(mixed % p.vocabularies[sg_lane] + p.offsets[sg_lane]);
   }
 }

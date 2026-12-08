@@ -61,6 +61,7 @@ static_assert(sizeof(NgramEmbeddingParams) == 36,
 #define NGRAM_EMBEDDING_NONE 0xffffffffu
 #define NGRAM_EMBEDDING_MAXIMUM_NGRAM 3u
 #define NGRAM_EMBEDDING_MAXIMUM_HEADS 16u
+#define NGRAM_EMBEDDING_CONV_THREADS 128u
 struct NgramHashParams {
   uint32_t lanes;
   uint32_t rows;

@@ -235,22 +235,13 @@ inline void gdn_prepare_prefill_phase(
     reductions[4 + simd_group] = key_sum;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (thread_index == 0) {
-    reductions[0] =
-        rsqrt((reductions[0] + reductions[1] + reductions[2] + reductions[3]) /
-                  HeadDim +
-              kRmsEpsilon);
-    reductions[4] =
-        rsqrt((reductions[4] + reductions[5] + reductions[6] + reductions[7]) /
-                  HeadDim +
-              kRmsEpsilon);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float q_inv = rsqrt((reductions[0] + reductions[1] + reductions[2] + reductions[3]) / HeadDim + kRmsEpsilon);
+  const float k_inv = rsqrt((reductions[4] + reductions[5] + reductions[6] + reductions[7]) / HeadDim + kRmsEpsilon);
   const ulong key_row = ulong(token) * KeyWidth;
   q[key_row + query_channel] =
-      bfloat(float(bfloat(query * reductions[0])) * 0.0078125f);
+      bfloat(float(bfloat(query * q_inv)) * 0.0078125f);
   k[key_row + query_channel] =
-      bfloat(float(bfloat(key * reductions[4])) * 0.08838834765f);
+      bfloat(float(bfloat(key * k_inv)) * 0.08838834765f);
   for (uint head = 0; head < HeadsPerKey; ++head) {
     const uint channel = value_channel + head * HeadDim;
     v[ulong(token) * ValueWidth + channel - 2 * KeyWidth] =

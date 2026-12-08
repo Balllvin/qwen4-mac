@@ -65,8 +65,14 @@ inline GdnConvTaps gdn_conv_taps(device const bfloat *packed, uint packed_width,
 inline bfloat gdn_conv_silu(GdnConvTaps taps, device const bfloat *conv_weights, uint channel) {
   constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS;
   float value = 0.0f;
-  for (uint tap = 0; tap < Taps; ++tap)
-    value += float(taps.row_of[tap][channel]) * float(conv_weights[channel * Taps + tap]);
+  if constexpr (Taps == 4) {
+    const bfloat4 w = *reinterpret_cast<device const bfloat4 *>(conv_weights + channel * 4);
+    for (uint tap = 0; tap < 4; ++tap)
+      value += float(taps.row_of[tap][channel]) * float(w[tap]);
+  } else {
+    for (uint tap = 0; tap < Taps; ++tap)
+      value += float(taps.row_of[tap][channel]) * float(conv_weights[channel * Taps + tap]);
+  }
   value = float(bfloat(value));
   return bfloat(splash_silu(value));
 }

@@ -60,7 +60,7 @@ void addPathHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionIn
   graph.add("ngram_embedding_commit",
             {std::move(convolutionInput), std::move(paths), std::move(layout)},
             ngramParams(shape, stepRows, true, false, sequences, foldRows),
-            {shape.history(), groups(shape.width()), sequences}, {kThreads, 1, 1});
+            {1, (shape.width() + kThreads * 4 - 1) / (kThreads * 4), sequences}, {kThreads, 1, 1});
   graph.addresses(laneAddressTable(historyIn, historyOut), true);
 }
 
@@ -84,7 +84,7 @@ void NgramEmbedding::addGate(metal::CommandGraph &graph, metal::MetalBuffer key,
   graph.add("ngram_embedding_gate",
             {std::move(key), std::move(value), std::move(streams), keyNorm.buffer, queryNorm.buffer,
              convolutionNorm.buffer, std::move(gated), std::move(convolutionInput)},
-            ngramParams(shape, rows, false), {rows, 1, 1}, {kThreads, 1, 1});
+            ngramParams(shape, rows, false), {rows, rows < 20 ? shape.streams : 1u, 1}, {kThreads, 1, 1});
 }
 
 void NgramEmbedding::addConvolution(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
@@ -113,12 +113,13 @@ void NgramEmbedding::addConvolution(metal::CommandGraph &graph, metal::MetalBuff
   // Without a tree the kernel binds another buffer for it, of which it reads
   // nothing.
   metal::MetalBuffer treeRows = inTree ? std::move(tree) : taps;
+  const uint32_t convGroups = (shape.width() + NGRAM_EMBEDDING_CONV_THREADS * 4 - 1) / (NGRAM_EMBEDDING_CONV_THREADS * 4);
   graph.add("ngram_embedding_conv",
             {std::move(convolutionInput), std::move(taps), std::move(gated), std::move(streams), std::move(layout),
              std::move(treeRows)},
             ngramParams(shape, rows.rows, writeHistory, inTree, rows.sequences),
-            {rows.bound + (writeHistory ? shape.history() : 0), groups(shape.width()), rows.sequences},
-            {kThreads, 1, 1});
+            {rows.bound + (writeHistory ? shape.history() : 0), convGroups, rows.sequences},
+            {NGRAM_EMBEDDING_CONV_THREADS, 1, 1});
   graph.addresses(laneAddressTable(historyIn, writeHistory ? historyOut : historyIn), writeHistory);
 }
 
@@ -173,7 +174,7 @@ void NgramEmbedding::addHash(metal::CommandGraph &graph, NgramHashBuffers buffer
   graph.add("ngram_embedding_hash",
             {std::move(buffers.tokens), std::move(buffers.tree), std::move(buffers.laneRows), std::move(buffers.before),
              std::move(buffers.indices)},
-            params, {groups(step.rows), 1, 1}, {kThreads, 1, 1});
+            params, {step.rows, 1, 1}, {32, 1, 1});
 }
 
 } // namespace splash::ops

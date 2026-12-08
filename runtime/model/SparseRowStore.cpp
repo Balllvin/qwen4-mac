@@ -70,14 +70,12 @@ public:
   // Empties the set for up to `count` ids.
   void begin(size_t count) {
     const size_t buckets = std::bit_ceil(std::max<size_t>(2 * count, 2));
-    if (ids_.size() < buckets) {
-      ids_.assign(buckets, 0);
-      orders_.assign(buckets, 0);
-      epochs_.assign(buckets, 0);
+    if (entries_.size() < buckets) {
+      entries_.assign(buckets, Entry{0, 0, 0});
       epoch_ = 0;
     }
     if (++epoch_ == 0) {
-      std::fill(epochs_.begin(), epochs_.end(), 0);
+      for (Entry &entry : entries_) entry.epoch = 0;
       epoch_ = 1;
     }
     mask_ = buckets - 1;
@@ -87,16 +85,19 @@ public:
   // The order `id` was first added in, and whether this call added it.
   std::pair<uint32_t, bool> add(uint32_t id) {
     size_t b = size_t(hashBucket(id, shift_));
-    while (epochs_[b] == epoch_ && ids_[b] != id) b = (b + 1) & mask_;
-    if (epochs_[b] == epoch_) return {orders_[b], false};
-    epochs_[b] = epoch_;
-    ids_[b] = id;
-    orders_[b] = size_++;
-    return {orders_[b], true};
+    while (entries_[b].epoch == epoch_ && entries_[b].id != id) b = (b + 1) & mask_;
+    if (entries_[b].epoch == epoch_) return {entries_[b].order, false};
+    entries_[b] = {id, size_++, epoch_};
+    return {entries_[b].order, true};
   }
 
 private:
-  std::vector<uint32_t> ids_, orders_, epochs_;
+  struct Entry final {
+    uint32_t id;
+    uint32_t order;
+    uint32_t epoch;
+  };
+  std::vector<Entry> entries_;
   uint32_t epoch_ = 0, size_ = 0, shift_ = 0;
   size_t mask_ = 0;
 };
@@ -147,13 +148,20 @@ struct SparseRowStore::Impl {
   std::unique_ptr<RowReader> reader;
   SparseRowStoreOptions options;
 
-  // The cache: slots of rows with their ids, a recency list (head most
-  // recent) and an open-addressed index of slot + 1 (0 empty).
+  // The cache: slots of rows with their metadata (id, previous, next packed in
+  // one cache line), a recency list (head most recent) and an open-addressed
+  // index of slot + 1 (0 empty).
+  struct SlotMeta final {
+    uint32_t id;
+    uint32_t previous;
+    uint32_t next;
+  };
   mutable std::mutex cacheMutex;
   uint64_t capacity = 0;
   uint64_t used = 0;
   std::unique_ptr<uint8_t[]> rows;
-  std::unique_ptr<uint32_t[]> ids, previous, next, buckets;
+  std::unique_ptr<SlotMeta[]> meta;
+  std::unique_ptr<uint32_t[]> buckets;
   uint64_t bucketMask = 0;
   uint32_t bucketShift = 0;
   uint32_t head = kNoSlot, tail = kNoSlot;
@@ -201,10 +209,13 @@ struct SparseRowStore::Impl {
     bucketMask = bucketCount - 1;
     bucketShift = 64 - uint32_t(std::countr_zero(bucketCount));
     rows = std::make_unique_for_overwrite<uint8_t[]>(capacity * table.rowBytes);
-    ids = std::make_unique_for_overwrite<uint32_t[]>(capacity);
-    previous = std::make_unique_for_overwrite<uint32_t[]>(capacity);
-    next = std::make_unique_for_overwrite<uint32_t[]>(capacity);
+    meta = std::make_unique_for_overwrite<SlotMeta[]>(capacity);
     buckets = std::make_unique<uint32_t[]>(bucketCount);
+    if (options.stageRows) {
+      unique.reserve(options.stageRows);
+      missing.reserve(options.stageRows);
+      destinations.reserve(options.stageRows);
+    }
   }
 
   // Cache operations, under cacheMutex.
@@ -212,18 +223,18 @@ struct SparseRowStore::Impl {
     for (uint64_t b = bucketOf(id);; b = (b + 1) & bucketMask) {
       const uint32_t entry = buckets[b];
       if (!entry) return kNoSlot;
-      if (ids[entry - 1] == id) return entry - 1;
+      if (meta[entry - 1].id == id) return entry - 1;
     }
   }
   void unlink(uint32_t slot) noexcept {
-    const uint32_t before = previous[slot], after = next[slot];
-    (before == kNoSlot ? head : next[before]) = after;
-    (after == kNoSlot ? tail : previous[after]) = before;
+    const uint32_t before = meta[slot].previous, after = meta[slot].next;
+    (before == kNoSlot ? head : meta[before].next) = after;
+    (after == kNoSlot ? tail : meta[after].previous) = before;
   }
   void pushFront(uint32_t slot) noexcept {
-    previous[slot] = kNoSlot;
-    next[slot] = head;
-    (head == kNoSlot ? tail : previous[head]) = slot;
+    meta[slot].previous = kNoSlot;
+    meta[slot].next = head;
+    (head == kNoSlot ? tail : meta[head].previous) = slot;
     head = slot;
   }
   void touch(uint32_t slot) noexcept {
@@ -234,11 +245,11 @@ struct SparseRowStore::Impl {
   // Removes `id`'s bucket, shifting the probe run after it back.
   void erase(uint32_t id) noexcept {
     uint64_t hole = bucketOf(id);
-    while (ids[buckets[hole] - 1] != id) hole = (hole + 1) & bucketMask;
+    while (meta[buckets[hole] - 1].id != id) hole = (hole + 1) & bucketMask;
     for (uint64_t probe = (hole + 1) & bucketMask;; probe = (probe + 1) & bucketMask) {
       const uint32_t entry = buckets[probe];
       if (!entry) break;
-      const uint64_t home = bucketOf(ids[entry - 1]);
+      const uint64_t home = bucketOf(meta[entry - 1].id);
       // The entry may move to the hole when its home is not in (hole, probe].
       if (((probe - home) & bucketMask) >= ((probe - hole) & bucketMask)) {
         buckets[hole] = entry;
@@ -258,10 +269,10 @@ struct SparseRowStore::Impl {
     } else {
       slot = tail;
       unlink(slot);
-      erase(ids[slot]);
+      erase(meta[slot].id);
       ++evictions;
     }
-    ids[slot] = id;
+    meta[slot].id = id;
     std::memcpy(slotRow(slot), bytes, table.rowBytes);
     uint64_t b = bucketOf(id);
     while (buckets[b]) b = (b + 1) & bucketMask;
@@ -285,7 +296,6 @@ struct SparseRowStore::Impl {
     const auto started = Clock::now();
     reader->read(table.offset + uint64_t{id} * table.rowBytes, {destination, table.rowBytes});
     readLatency.add(nanosecondsSince(started));
-    readBytes.fetch_add(table.rowBytes, std::memory_order_relaxed);
   }
   void count(const SsdReaders::Tally &tally) {
     readRetries.fetch_add(tally.retries, std::memory_order_relaxed);
@@ -312,6 +322,7 @@ struct SparseRowStore::Impl {
           ++read;
         }
     }
+    readBytes.fetch_add(read * table.rowBytes, std::memory_order_relaxed);
     prefetchRead.fetch_add(read, std::memory_order_relaxed);
     prefetchDropped.fetch_add(prefetch.ids.size() - read, std::memory_order_relaxed);
     const std::lock_guard lock(prefetchMutex);
@@ -371,7 +382,7 @@ void SparseRowStore::commit() {
     if (bytes) values[bytes - 1] = values[bytes - 1];
   };
   touch(s.rows.get(), s.capacity * s.table.rowBytes);
-  for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()}) touch(array, s.capacity * sizeof(uint32_t));
+  touch(s.meta.get(), s.capacity * sizeof(Impl::SlotMeta));
   touch(s.buckets.get(), (s.bucketMask + 1) * sizeof(uint32_t));
 }
 
@@ -411,7 +422,9 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   s.missing.clear();
   {
     const std::lock_guard lock(s.cacheMutex);
-    for (uint32_t u = 0; u < s.unique.size(); ++u) {
+    const size_t uniqueCount = s.unique.size();
+    for (uint32_t u = 0; u < uniqueCount; ++u) {
+      if (u + 4 < uniqueCount) __builtin_prefetch(&s.buckets[s.bucketOf(s.unique[u + 4])], 0, 1);
       const uint32_t slot = s.find(s.unique[u]);
       if (slot == kNoSlot) {
         s.missing.push_back(u);
@@ -423,18 +436,38 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   }
 
   if (!s.missing.empty()) {
+    // Order missing reads by file offset for page-cache/NVMe locality.
+    std::sort(s.missing.begin(), s.missing.end(),
+              [&](uint32_t a, uint32_t b) { return s.unique[a] < s.unique[b]; });
     s.destinations.clear();
     for (const uint32_t u : s.missing) s.destinations.push_back(rows.data() + uint64_t{u} * rowBytes);
     // No reader writes into `rows` once the reads returned.
     SsdReaders::Tally tally;
     try {
-      s.options.readers->run(
-          s.missing.size(), [&](size_t index) { s.readRow(s.unique[s.missing[index]], s.destinations[index]); },
-          &tally);
-      s.count(tally);
+      if (s.missing.size() == 1) {
+        try {
+          s.readRow(s.unique[s.missing[0]], s.destinations[0]);
+        } catch (...) {
+          ++tally.retries;
+          try {
+            s.readRow(s.unique[s.missing[0]], s.destinations[0]);
+          } catch (...) {
+            ++tally.failures;
+            s.count(tally);
+            throw;
+          }
+        }
+        s.count(tally);
+      } else {
+        s.options.readers->run(
+            s.missing.size(), [&](size_t index) { s.readRow(s.unique[s.missing[index]], s.destinations[index]); },
+            &tally);
+        s.count(tally);
+      }
+      s.readBytes.fetch_add(uint64_t{s.missing.size()} * rowBytes, std::memory_order_relaxed);
       s.reader->checkUnchanged();
     } catch (const std::exception &error) {
-      s.count(tally);
+      if (s.missing.size() > 1) s.count(tally);
       s.poison(error.what());
       s.throwPoisoned();
     }
