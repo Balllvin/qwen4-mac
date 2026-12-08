@@ -2918,7 +2918,9 @@ void BackendInstrumentation::stageExpertTiles(MetalBackend &backend) {
 }
 
 bool BackendInstrumentation::hasFunction(const MetalBackend &backend, std::string_view name) {
-    return [backend.impl_->library.functionNames containsObject:checkedNSString(name, "function name")];
+    if (backend.impl_->library.single)
+        return [backend.impl_->library.single.functionNames containsObject:checkedNSString(name, "function name")];
+    return backend.impl_->library.byFunction.contains(std::string(name));
 }
 
 uint64_t BackendInstrumentation::lastCommandBuffers(const MetalBackend &backend) {

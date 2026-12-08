@@ -200,7 +200,7 @@ void LinearPlan::requireConfiguration() const {
     if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
         c.oneGateUpPass)
       throw std::invalid_argument(
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes");
+          "the matrix block tile takes up to row groups' rows, a group per simdgroup, a gate/up in two passes");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {
@@ -216,7 +216,9 @@ void LinearPlan::requireConfiguration() const {
   }
   if (!c.validSplits() || (k / 32) % c.splits)
     throw std::invalid_argument("staged block splits take whole 32-input groups");
-  if (!decodeTiles) throw std::invalid_argument("the staged block tile runs plans of up to 128 rows");
+  if (!decodeTiles)
+    throw std::invalid_argument("the staged block tile runs plans of up to " + std::to_string(kMaximumStagedRows) +
+                                " rows");
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {

@@ -422,7 +422,8 @@ void checkTapeRows(const Fixture &fixture, const StepInputs &step, uint32_t laye
       const std::vector<double> key =
           normalizedHead(fixture, step, token, keyWidth + head * kHeadDim, kKeyScale);
       for (uint32_t dim = 0; dim < kHeadDim; ++dim)
-        require(closeBfloat(kv[head * kHeadDim + dim], key[dim], 3.0, 1e-6),
+        // The kernel rounds normalized key * kKeyScale to bf16 before writing the tape.
+        require(closeBfloat(kv[head * kHeadDim + dim], roundBfloat(key[dim]), 3.0, 1e-6),
                 where + ": tape k row mismatch");
     }
     for (uint32_t channel = 2 * keyWidth; channel < shape.convolutionDimension; ++channel)
@@ -1363,7 +1364,9 @@ void narrowCells(Fixture &fixture, const Cell &narrow) {
 // that took its tree rows at another row than its first (lanes 2 and 3 of
 // the first step, at lane x 16) runs another lane's tree or a chain.
 void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format) {
-  constexpr std::array<std::array<uint32_t, kMaxLanes>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
+  constexpr std::array<std::array<uint32_t, kMaxLanes>, 2> kBlockRows{
+      {{16, 5, 9, 12, 5, 6, 5, 6, 7, 11, 5, 8, 14, 5, 9, 6},
+       {6, 5, 7, 5, 12, 9, 5, 15, 8, 6, 10, 5, 13, 7, 5, 11}}};
   const std::string what = std::string("ragged trees vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format));
   const GdnHeadOrder order = float32 ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped;
@@ -1488,10 +1491,10 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   if (narrow) narrowCells(tree, cell);
   // Narrow and wide trees, and a chain whose last row is its second last's
   // sibling; the last lane holds only its first rows.
-  std::array<BlockTree, kMaxLanes> trees{randomTree(random, blockRows, 3), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 1), randomTree(random, blockRows, 4),
-                                         randomTree(random, blockRows, 2), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 3), randomTree(random, blockRows, 4)};
+  const std::array<uint32_t, kMaxLanes> kDepths{
+      3, blockRows, 1, 4, 2, blockRows, 3, 4, 2, blockRows, 4, 1, 3, 2, blockRows, 3};
+  std::array<BlockTree, kMaxLanes> trees;
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) trees[lane] = randomTree(random, blockRows, kDepths[lane]);
   trees[2].parent.back() = blockRows - 3;
   std::array<uint32_t, kMaxLanes> held;
   held.fill(blockRows);

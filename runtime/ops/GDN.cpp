@@ -238,7 +238,9 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                               state.convolutionStateBytes,
                               {},
                               {},
-                              {}};
+                              {},
+                              lanes,
+                              0};
   const uint32_t rows = buffers.rows;
   requireBytes(buffers.packed, packedBytes(shape, rows), "GDN packed");
   requireMixerWeights(shape, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias);
@@ -276,15 +278,10 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
         throw std::invalid_argument("invalid GDN decode tape");
     requireBytes(buffers.tape, std::max(params.pending_tape[lane], params.step_tape[lane]) + tapeBytes, "GDN tape");
   }
-  // The widest production dispatch: two inputs, two states per lane, seven
-  // tensors and two scratch buffers.
-  static_assert(2 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + 2 <= metal::kInlineBufferBindings,
-                "GDN decode bindings outgrow the inline binding capacity");
   metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
-  appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
   requireStates(shape, state, layer, lanes, buffers.currentStates, buffers.nextStates);
   bindings.insert(bindings.end(), {buffers.tape, buffers.decayWeights, buffers.timeBias, buffers.mixerNorm.buffer,
                                    buffers.hidden, buffers.tree, buffers.laneRows});
@@ -294,6 +291,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
             std::move(bindings), params, {shape.valueHeads, lanes, 1});
+  graph.addresses(laneAddressTable(buffers.currentStates.first(lanes), buffers.nextStates.first(lanes)), true);
   if (!prepare) return {};
   return {buffers.hidden, input};
 }

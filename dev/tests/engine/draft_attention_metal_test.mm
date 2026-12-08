@@ -740,11 +740,14 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr uint16_t kUntouched = 0xC2C2;
   const uint64_t ringElements = ringElementsOf(shape);
   Random random(0x7061636bULL + shape.hiddenSize + shape.qkvSize);
-  const std::array<LaneRows, kLanes> packed{{{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {25, 7}, {32, 4}}};
-  const std::array<uint32_t, kLanes> starts{2044, 0, 4101, 300, 6140, 17, 1023, 8190},
-      retained{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF};
+  const std::array<LaneRows, kLanes> packed{
+      {{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {25, 7}, {32, 4},
+       {36, 6}, {42, 3}, {45, 7}, {52, 1}, {53, 8}, {61, 4}, {65, 2}, {67, 5}}};
+  const std::array<uint32_t, kLanes> starts{
+      2044, 0, 4101, 300, 6140, 17, 1023, 8190, 500, 2048, 4095, 11, 7000, 333, 6144, 900},
+      retained{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF, 0x1F, 0x7, 0x3F, 0x1, 0xFF, 0xF, 0x3, 0x1F};
   const MetalBuffer keyNorm = randomBfloat(backend, kHeadDim, random, "draft key norm");
-  const MetalBuffer kv = randomBfloat(backend, uint64_t{36} * kRowWidth, random, "draft packed kv");
+  const MetalBuffer kv = randomBfloat(backend, uint64_t{72} * kRowWidth, random, "draft packed kv");
   const auto table = [&](bool sine) {
     const uint64_t count = uint64_t{kLanes} * kRopeRows * kHeadDim / 2;
     MetalBuffer result = backend.allocateBuffer(count * sizeof(float), BufferStorage::Shared, "draft rope");
@@ -1200,7 +1203,9 @@ int main(int argc, char **argv) {
         runCase(backend, 4, shape, {512, 513, 1024, 1536}, splits);
         runCase(backend, 4, shape, {2046, 2049, 4095, 4096}, splits);
         runCase(backend, 2, shape, {8191, 262144, 0, 0}, splits);
-        runCase(backend, kLanes, shape, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
+        runCase(backend, kLanes, shape,
+                {262137, 4094, 500, 6143, 512, 2049, 0, 8191, 17, 1024, 4096, 2047, 12000, 300, 6144, 262140},
+                splits);
       }
     }
     std::cout << "draft_attention_metal_test: PASS\n";

@@ -1718,12 +1718,13 @@ void attentionBlocks(metal::MetalBackend &backend) {
       // layout.
       const auto bindsLists = [&](const metal::ComputeDispatch &split, const metal::ComputeDispatch &reduce,
                                   uint32_t after) {
-        // The lanes' page tables from index 3, then the tree rows' place.
-        constexpr uint32_t t = 3 + SPLASH_MAXIMUM_BATCH_WIDTH;
+        constexpr uint32_t t = 3;
         return split.buffers.size() == t + 5 + after && split.buffers[t].buffer.sameView(partials) &&
                split.buffers[t + 1].buffer.sameView(laneRows) && split.buffers[t + 2].buffer.sameView(boundLists) &&
                split.buffers[t + 3].buffer.sameView(boundCounts) && split.buffers[t + 4].buffer.sameView(partials) &&
-               split.bytes.size() == 1 && split.bytes[0].index == t + 5 + after && reduce.buffers.size() == 8 &&
+               split.bytes.size() == 1 && split.bytes[0].index == t + 5 + after &&
+               split.addresses.buffers && split.addresses.buffers->size() == sequences.size() &&
+               split.addresses.index == t + 6 + after && reduce.buffers.size() == 8 &&
                reduce.buffers[2].buffer.sameView(packed) && reduce.buffers[3].buffer.sameView(hidden) &&
                reduce.buffers[4].buffer.sameView(hidden) && reduce.buffers[5].buffer.sameView(hidden) &&
                reduce.buffers[6].buffer.sameView(laneRows) && reduce.buffers[7].buffer.sameView(boundCounts) &&
@@ -1749,8 +1750,8 @@ void attentionBlocks(metal::MetalBackend &backend) {
         metal::CommandGraph located;
         attend(located, {listBuffer, counts, listStride, first, locations, locationPages});
         const metal::ComputeDispatch &split = located.dispatches()[0];
-        require(bindsLists(split, located.dispatches()[1], 2) && split.buffers[8 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locations) &&
-                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout),
+        require(bindsLists(split, located.dispatches()[1], 2) && split.buffers[8].buffer.sameView(locations) &&
+                    split.buffers[9].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout),
                 "a located split does not bind its lists' locations and their pages before its parameters");
         rejects([&] { attend(refused, {listBuffer, counts, listStride, first, locations, {}}); },
                 "attention block locations need their pages", "block locations without pages were taken");
@@ -1781,7 +1782,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
     metal::CommandGraph masked, listless, unmasked;
     attendTree(masked, {listBuffer, counts, entries, first, {}, {}, rowMasks});
     attendTree(listless, {listBuffer, counts, 0, 0, {}, {}, rowMasks});
-    constexpr uint32_t t = 3 + SPLASH_MAXIMUM_BATCH_WIDTH;
+    constexpr uint32_t t = 3;
     require(masked.dispatches()[0].buffers[t].buffer.sameView(treeRows) &&
                 masked.dispatches()[0].buffers[t + 1].buffer.sameView(treeLayout) &&
                 masked.dispatches()[0].buffers[t + 4].buffer.sameView(rowMasks) &&

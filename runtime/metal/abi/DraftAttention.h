@@ -108,10 +108,11 @@ static_assert(sizeof(DraftContextParams) == 8,
 // start_position[l] + i, rotated by the lane's RoPE row i (a lane's RoPE rows
 // are its verify block's positions, SPLASH_TARGET_VERIFY_ROWS a lane).
 struct DraftContextBatchParams {
+  uint32_t lanes;
   uint32_t start_position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(DraftContextBatchParams) == 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(DraftContextBatchParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft context commit parameters are the same size on both sides");
 
 // A context window holds, per ring slot, the draft's context row, from which

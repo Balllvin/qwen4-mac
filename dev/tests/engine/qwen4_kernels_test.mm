@@ -1678,7 +1678,7 @@ void qsaPackedLanes(MetalBackend &backend) {
   std::vector<QsaLane> history;
   std::vector<MetalBuffer> indexes(lanes);
   std::vector<std::vector<uint8_t>> before;
-  const std::array<uint32_t, lanes> sizes{5, 8, 1, 6, 7, 3, 2, 4};
+  const std::array<uint32_t, lanes> sizes{5, 8, 1, 6, 7, 3, 2, 4, 6, 2, 8, 4, 5, 2, 4, 7};
   for (uint32_t l = 0; l < lanes; ++l) {
     const uint32_t anchor = 2045 + 61 * l;
     history.push_back(qsaHistory(backend, rng, anchor, (anchor + 16 + kQsaPage - 1) / kQsaPage, indexes[l],
@@ -1692,9 +1692,12 @@ void qsaPackedLanes(MetalBackend &backend) {
   // Paths that complete a block: 3 rows of the first lane, the branch's
   // deepest row, the anchor alone, 4 rows of the fourth lane, then 3 rows, 2
   // rows, the anchor alone and every row.
-  const std::array<uint32_t, lanes> paths{splash::test::chainPath(3), lane[1].tree[5].ancestors, 1,
-                                          splash::test::chainPath(4), splash::test::chainPath(3),
-                                          splash::test::chainPath(2), 1, splash::test::chainPath(4)};
+  const std::array<uint32_t, lanes> paths{
+      splash::test::chainPath(3), lane[1].tree[5].ancestors, 1, splash::test::chainPath(4),
+      splash::test::chainPath(3), splash::test::chainPath(2), 1, splash::test::chainPath(4),
+      splash::test::chainPath(3), splash::test::chainPath(2), splash::test::chainPath(5),
+      splash::test::chainPath(4), splash::test::chainPath(3), splash::test::chainPath(2), 1,
+      splash::test::chainPath(4)};
   std::vector<const QsaLane *> all;
   for (const QsaLane &x : history) all.push_back(&x);
   const QsaTreeResult together = qsaTreeStep(backend, lane, all, top, words, weights, paths);
@@ -2006,7 +2009,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
     params.vocabularies[h] = 19999999 + h * 7919;
     params.offsets[h] = h * 20000000;
   }
-  const std::array<ops::LaneRows, SPLASH_MAXIMUM_BATCH_WIDTH> packed{
+  const std::array<ops::LaneRows, 8> packed{
       {{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 7}, {30, 2}, {32, 4}}};
   constexpr uint32_t kNoLane = 3;
   const std::vector<uint32_t> tokens = {5, 6, eos, 7, 8, 9, 10, 11, 1, 2, 3, 4, 5, 248319, 0, 12, eos, 13, 14, 15,

@@ -557,7 +557,10 @@ void draftGateUpScratch() {
                   "the gate/up workspace is not the staged tile's rows of a draft's lanes");
           for (uint32_t step = 1; step <= lanes; ++step) {
             const uint32_t rows = step * SPLASH_DRAFT_QUERY_ROWS;
-            const LinearPlan pair = plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, &up);
+            const LinearEpilogue epilogue =
+                rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
+            const LinearPlan pair =
+                plans.draftDecodeLinear().plan(up, rows, epilogue, epilogue == LinearEpilogue::GateUp ? &up : nullptr);
             require(bound >= pair.gateScratchBytes(),
                     "the gate/up workspace is below a draft's pair on its formats' tile");
             tallerTile |= pair.gateScratchBytes() && pair.storageRows() > rows;

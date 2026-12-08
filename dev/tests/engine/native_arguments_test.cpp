@@ -316,9 +316,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
-  for (const char *requests : {"0", "9", "-1", "eight", ""})
+  for (const char *requests : {"0", "17", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
-            "--max-concurrent-requests requires an integer in [1, 8]");
+            "--max-concurrent-requests requires an integer in [1, 16]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
   // The server passes bytes, auto or off.

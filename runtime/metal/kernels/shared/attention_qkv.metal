@@ -10,8 +10,8 @@
 // W: the q/k norm weights' stored type (float: a GGUF's F32 norms, _f32);
 // CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_, and
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
-// and Gated: full_qkv_storage_phase's. A sequence's page table is its binding
-// among the eight (SPLASH_LANE_BINDING).
+// and Gated: full_qkv_storage_phase's. A sequence's page table is in the
+// dispatch's address table.
 #define ATTENTION_QKV(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor)     \
   kernel void Name(                                                                                          \
       device const bfloat *qkv [[buffer(0)]],                                                                \
@@ -20,12 +20,9 @@
       device const float *rope_cos [[buffer(3)]],                                                            \
       device const float *rope_sin [[buffer(4)]],                                                            \
       device bfloat *queries [[buffer(5)]],                                                                  \
-      device const SplashKvPage *page_table0 [[buffer(6)]],                                                  \
-      device const SplashKvPage *page_table1 [[buffer(7)]],                                                  \
-      device const SplashKvPage *page_table2 [[buffer(8)]],                                                  \
-      device const SplashKvPage *page_table3 [[buffer(9)]], device const SplashKvPage *page_table4 [[buffer(10)]], device const SplashKvPage *page_table5 [[buffer(11)]], device const SplashKvPage *page_table6 [[buffer(12)]], device const SplashKvPage *page_table7 [[buffer(13)]],                                                  \
-      device const SplashLaneRows *layout [[buffer(14)]],                                                    \
-      constant SplashAttentionParams &params [[buffer(15)]],                                                 \
+      device const SplashLaneRows *layout [[buffer(6)]],                                                     \
+      constant SplashAttentionParams &params [[buffer(7)]],                                                  \
+      constant ulong *page_tables [[buffer(8)]],                                                             \
       uint3 group [[threadgroup_position_in_grid]],                                                          \
       uint thread_index [[thread_index_in_threadgroup]],                                                     \
       uint lane [[thread_index_in_simdgroup]],                                                               \
@@ -35,7 +32,7 @@
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor>(  \
         qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                    \
-        SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), layout, params,     \
+        lane_address<const SplashKvPage>(page_tables, group.z), layout, params,                              \
         reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
   }
 
@@ -46,12 +43,9 @@
       device const W *q_norm [[buffer(1)]],                                                                  \
       device const W *k_norm [[buffer(2)]],                                                                  \
       device bfloat *queries [[buffer(3)]],                                                                  \
-      device const SplashKvPage *page_table0 [[buffer(4)]],                                                  \
-      device const SplashKvPage *page_table1 [[buffer(5)]],                                                  \
-      device const SplashKvPage *page_table2 [[buffer(6)]],                                                  \
-      device const SplashKvPage *page_table3 [[buffer(7)]], device const SplashKvPage *page_table4 [[buffer(8)]], device const SplashKvPage *page_table5 [[buffer(9)]], device const SplashKvPage *page_table6 [[buffer(10)]], device const SplashKvPage *page_table7 [[buffer(11)]],                                                  \
-      device const SplashLaneRows *layout [[buffer(12)]],                                                     \
-      constant SplashAttentionParams &params [[buffer(13)]],                                                  \
+      device const SplashLaneRows *layout [[buffer(4)]],                                                     \
+      constant SplashAttentionParams &params [[buffer(5)]],                                                  \
+      constant ulong *page_tables [[buffer(6)]],                                                             \
       uint3 group [[threadgroup_position_in_grid]],                                                          \
       uint thread_index [[thread_index_in_threadgroup]],                                                     \
       uint lane [[thread_index_in_simdgroup]],                                                               \
@@ -61,7 +55,7 @@
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, W, CacheElement, ValuesTokenMajor>(            \
         qkv, q_norm, k_norm, nullptr, nullptr, queries,                                                      \
-        SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), layout, params,     \
+        lane_address<const SplashKvPage>(page_tables, group.z), layout, params,                              \
         reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
   }
 // Each geometry's instances for its pages' formats and the norm types its

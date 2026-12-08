@@ -14,6 +14,7 @@
 #include "ops/PagedAttention.hpp"
 #include "ops/RoPE.hpp"
 #include "ops/KernelCalibration.hpp"
+#include "ops/LaneBindings.hpp"
 #include "ops/LaneRows.hpp"
 
 #include <algorithm>
@@ -781,10 +782,9 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                                  .block_list = 0};
       metal::CommandGraph graph;
       // Without tree rows the split binds another buffer in their place.
-      std::vector<metal::MetalBuffer> split{staging.queries, partials, statistics};
-      split.insert(split.end(), data.tables.begin(), data.tables.end());
-      split.insert(split.end(), {partials, staging.layout});
-      graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, data.lanes, splits});
+      graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
+                {kKvHeads, data.lanes, splits});
+      graph.addresses(ops::laneAddressTable(data.tables));
       // The ungated plain reduce reads no packed row and writes no table, so
       // the output rows take those bindings too.
       graph.add(plan.reducePipeline(),
@@ -817,7 +817,8 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
     return std::vector<uint16_t>(begin, begin + staging.output.sizeBytes() / 2);
   };
   const ops::AttentionVariant whole{.rotated = true, .windowTokens = 0};
-  constexpr std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> kWithin{0, 31, 200, 504, 1, 100, 300, 496};
+  constexpr std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> kWithin{
+      0, 31, 200, 504, 1, 100, 300, 496, 17, 64, 128, 255, 350, 400, 450, 511};
   require(outputs(kWindowed, true, kWithin.size(), 8, kWithin) == outputs(whole, true, kWithin.size(), 8, kWithin),
           "a windowed verify inside its window differs from the whole history's");
   require(outputs(kWindowed, false, 1, 300, {0, 0, 0, 0}) == outputs(whole, false, 1, 300, {0, 0, 0, 0}) &&
@@ -986,7 +987,9 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
                              (rotated ? "" : "_nope") + (float32 ? "_f32" : "");
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
-              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) + SPLASH_MAXIMUM_BATCH_WIDTH,
+              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
+              graph.dispatches()[0].addresses.buffers &&
+              graph.dispatches()[0].addresses.buffers->size() == lanes,
           "the projection runs another kernel or binds tables it does not read");
   // A row's stored element of a K/V tensor: a BF16 page's value, or an INT8
   // page's code times its row's scale, and the scale.

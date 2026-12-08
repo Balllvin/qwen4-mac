@@ -294,7 +294,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
       uint64_t{lanes} * ExecutionLimits::draftQueryRows * layout.attentionSize * sizeof(uint16_t);
   const metal::MetalBuffer attentionQueries =
       singleSplit ? backend_.view(buffers.attention, queryBytes, queryBytes) : buffers.attention;
-  const ops::Linear &linear = operators_.draftLinear();
+  const ops::Linear &linear = operators_.draftDecodeLinear();
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
@@ -364,12 +364,22 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
         {buffers.normalized, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.convolved},
         attentionPlan, ops::DraftConvolutionStage::Prepare);
-    linear.add(graph,
-               {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
-                .scratch = scratch},
-               weights.upProjection,
-               linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
-               &weights.gateProjection);
+    if (rows <= ops::kMaximumDecodeTileRows) {
+      linear.add(graph,
+                 {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+                  .scratch = scratch},
+                 weights.upProjection,
+                 linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
+                 &weights.gateProjection);
+    } else {
+      const ops::PreparedInput gateInput = linear.add(
+          graph, {.input = buffers.convolved, .output = buffers.gateScratch, .scratch = scratch},
+          weights.gateProjection, linear.plan(weights.gateProjection, rows));
+      linear.add(graph,
+                 {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+                  .scratch = scratch, .prepared = gateInput},
+                 weights.upProjection, linear.plan(weights.upProjection, rows, ops::LinearEpilogue::UpWithGate));
+    }
     linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
                weights.downProjection, linear.plan(weights.downProjection, rows));
     if (layer + 1 < layout.layers) {

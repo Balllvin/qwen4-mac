@@ -84,9 +84,11 @@ struct GDNDecodeBatchParams {
   uint64_t pending_tape[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint64_t step_tape[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t pending_path[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t lanes;
+  uint32_t reserved;
 };
 
-static_assert(sizeof(GDNDecodeBatchParams) == 32 + 20 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(GDNDecodeBatchParams) == 40 + 20 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "GDN decode parameters are the same size on both sides");
 
 // A fold of the first `rows` rows of a lane's accepted path of its step alone

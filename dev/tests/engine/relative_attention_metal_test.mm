@@ -8,6 +8,7 @@
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/RelativeAttention.h"
 #include "ops/KernelCalibration.hpp"
+#include "ops/LaneBindings.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/RelativeAttention.hpp"
@@ -736,10 +737,11 @@ bool checkDirectBits(metal::MetalBackend &backend, const Case &data, const Step 
                             .layout_row = 0, .stage_row = 0, .chunk_stride = step.stride,
                             .page_table_entries = sequences[0].page_table_entries, .split_count = 1,
                             .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
-      std::vector<metal::MetalBuffer> split{step.staging.queries, partials, statistics};
-      split.insert(split.end(), data.tables.begin(), data.tables.end());
-      split.insert(split.end(), {partials, step.layout, step.staging.states, data.weights.bias});
-      graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, kv::attentionTiles(step.rows), 1});
+      graph.add(plan.splitPipeline(),
+                {step.staging.queries, partials, statistics, partials, step.layout, step.staging.states,
+                 data.weights.bias},
+                params, {kKvHeads, kv::attentionTiles(step.rows), 1});
+      graph.addresses(ops::laneAddressTable(data.tables));
       graph.add(plan.reducePipeline(),
                 {partials, statistics, step.inputs.projection, hidden, hidden, hidden, step.layout,
                  step.staging.sinks},
@@ -894,10 +896,11 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                           .page_table_entries = sequence.page_table_entries, .split_count = splits,
                           .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
     metal::CommandGraph graph;
-    std::vector<metal::MetalBuffer> split{step.staging.queries, partials, statistics};
-    split.insert(split.end(), data.tables.begin(), data.tables.end());
-    split.insert(split.end(), {partials, step.layout, step.staging.states, data.weights.bias});
-    graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, 1, splits});
+    graph.add(plan.splitPipeline(),
+              {step.staging.queries, partials, statistics, partials, step.layout, step.staging.states,
+               data.weights.bias},
+              params, {kKvHeads, 1, splits});
+    graph.addresses(ops::laneAddressTable(data.tables));
     graph.add(plan.reducePipeline(),
               {partials, statistics, step.inputs.projection, step.output, step.output, step.output, step.layout,
                step.staging.sinks},
@@ -1007,10 +1010,11 @@ void runMultiPass(metal::MetalBackend &backend, const Case &data, const Step &st
   metal::CommandGraph graph;
   RelativeAttention::addProjection(graph, step.inputs, data.weights, step.staging, data.layer,
                                    std::span(data.tables).first(1), sequences, rows, data.layout, data.variant);
-  std::vector<metal::MetalBuffer> split{step.staging.queries, partials, statistics};
-  split.insert(split.end(), data.tables.begin(), data.tables.end());
-  split.insert(split.end(), {step.tree ? step.tree : partials, step.layout, step.staging.states, data.weights.bias});
-  graph.add("relative_attention_" + format + "_split" + window, std::move(split), params, {kKvHeads, 1, splits});
+  graph.add("relative_attention_" + format + "_split" + window,
+            {step.staging.queries, partials, statistics, step.tree ? step.tree : partials, step.layout,
+             step.staging.states, data.weights.bias},
+            params, {kKvHeads, 1, splits});
+  graph.addresses(ops::laneAddressTable(data.tables));
   graph.add("relative_attention_reduce" + window,
             {partials, statistics, step.inputs.projection, step.output, step.output, step.output, step.layout,
              step.staging.sinks},
@@ -1069,13 +1073,13 @@ void checkDecodeSplitCounts(metal::MetalBackend &backend, kv::Format format, boo
                           .stage_row = 0, .chunk_stride = kPageTokens,
                           .page_table_entries = sequence.page_table_entries, .split_count = splits,
                           .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
-    std::vector<metal::MetalBuffer> bindings{step.inputs.projection, step.inputs.keys, step.inputs.values,
-                                             data.weights.queryScale, data.weights.relativeScale, data.weights.bias,
-                                             partials, statistics, counters, step.output, step.output, step.output};
-    bindings.insert(bindings.end(), data.tables.begin(), data.tables.end());
-    bindings.insert(bindings.end(), {step.tree, step.layout});
     metal::CommandGraph graph;
-    graph.add(plan.decodePipeline(), std::move(bindings), params, {kKvHeads, 1, splits});
+    graph.add(plan.decodePipeline(),
+              {step.inputs.projection, step.inputs.keys, step.inputs.values, data.weights.queryScale,
+               data.weights.relativeScale, data.weights.bias, partials, statistics, counters, step.output, step.output,
+               step.output, step.tree, step.layout},
+              params, {kKvHeads, 1, splits});
+    graph.addresses(ops::laneAddressTable(data.tables), true);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const std::string what = describe(data, "tree decode") + " of " + std::to_string(splits) + " splits";
     checkOutput(data, step, what);
@@ -1103,7 +1107,8 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
     return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
   };
   constexpr ops::RelativeAttentionVariant whole{.windowTokens = 0, .positionScaled = false};
-  constexpr std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> kWithin{0, 31, 500, 1015, 1, 300, 700, 1008};
+  constexpr std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> kWithin{
+      0, 31, 500, 1015, 1, 300, 700, 1008, 17, 64, 128, 255, 420, 610, 800, 1000};
   require(outputs(kSliding, true, kWithin.size(), kLaneRows, kWithin) ==
               outputs(whole, true, kWithin.size(), kLaneRows, kWithin),
           "a windowed verify inside its window differs from the whole history's");

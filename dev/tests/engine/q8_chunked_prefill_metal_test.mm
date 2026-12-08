@@ -313,10 +313,10 @@ SplashAttentionParams sequenceParams(const Case &data, uint32_t splits = 0) {
   return params;
 }
 
-// A dispatch of one sequence binds its page table in every sequence's place.
-void setPageTables(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> table, NSUInteger first) {
-  for (NSUInteger index = first; index < first + SPLASH_MAXIMUM_BATCH_WIDTH; ++index)
-    [encoder setBuffer:table offset:0 atIndex:index];
+void setPageTables(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> table, NSUInteger index) {
+  const uint64_t address = table.gpuAddress;
+  [encoder setBytes:&address length:sizeof(address) atIndex:index];
+  [encoder useResource:table usage:MTLResourceUsageRead];
 }
 
 // The case's one sequence as the command's layout: its rows from row 0.
@@ -332,8 +332,8 @@ void encodeStore(id<MTLComputeCommandEncoder> encoder,
   setLayout(encoder, data, 0);
   [encoder setBuffer:data.chunkKeys offset:0 atIndex:1];
   [encoder setBuffer:data.chunkValues offset:0 atIndex:2];
-  setPageTables(encoder, data.pageTableBuffer, 3);
-  [encoder setBytes:&params length:sizeof(params) atIndex:3 + SPLASH_MAXIMUM_BATCH_WIDTH];
+  [encoder setBytes:&params length:sizeof(params) atIndex:3];
+  setPageTables(encoder, data.pageTableBuffer, 4);
   data.pool->use(encoder, MTLResourceUsageWrite);
   [encoder dispatchThreadgroups:MTLSizeMake(kKvHeads, data.params.chunk_tokens, 1)
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
@@ -362,11 +362,11 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
   [encoder setBuffer:data.queries offset:0 atIndex:0];
   [encoder setBuffer:data.partials offset:0 atIndex:1];
   [encoder setBuffer:data.statistics offset:0 atIndex:2];
-  setPageTables(encoder, data.pageTableBuffer, 3);
   // Without tree rows the split binds another buffer in their place.
-  [encoder setBuffer:data.partials offset:0 atIndex:3 + SPLASH_MAXIMUM_BATCH_WIDTH];
-  setLayout(encoder, data, 4 + SPLASH_MAXIMUM_BATCH_WIDTH);
-  [encoder setBytes:&params length:sizeof(params) atIndex:5 + SPLASH_MAXIMUM_BATCH_WIDTH];
+  [encoder setBuffer:data.partials offset:0 atIndex:3];
+  setLayout(encoder, data, 4);
+  [encoder setBytes:&params length:sizeof(params) atIndex:5];
+  setPageTables(encoder, data.pageTableBuffer, 6);
   data.pool->use(encoder, MTLResourceUsageRead);
   [encoder dispatchThreadgroups:MTLSizeMake(split.x, split.y, split.z)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -882,10 +882,13 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
   [encoder setBuffer:layout offset:0 atIndex:0];
   [encoder setBuffer:chunkKeys offset:0 atIndex:1];
   [encoder setBuffer:chunkValues offset:0 atIndex:2];
-  // Every table's place is bound, lanes past the batch's with lane 0's.
-  for (uint32_t lane = 0; lane < SPLASH_MAXIMUM_BATCH_WIDTH; ++lane)
-    [encoder setBuffer:tableBuffers[lane < lanes ? lane : 0] offset:0 atIndex:3 + lane];
-  [encoder setBytes:&params length:sizeof(params) atIndex:3 + SPLASH_MAXIMUM_BATCH_WIDTH];
+  [encoder setBytes:&params length:sizeof(params) atIndex:3];
+  std::array<uint64_t, SPLASH_MAXIMUM_BATCH_WIDTH> tableAddresses{};
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    tableAddresses[lane] = tableBuffers[lane].gpuAddress;
+    [encoder useResource:tableBuffers[lane] usage:MTLResourceUsageRead];
+  }
+  [encoder setBytes:tableAddresses.data() length:lanes * sizeof(uint64_t) atIndex:4];
   pool.use(encoder, MTLResourceUsageWrite);
   [encoder dispatchThreadgroups:MTLSizeMake(kKvHeads, rows, lanes)
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];

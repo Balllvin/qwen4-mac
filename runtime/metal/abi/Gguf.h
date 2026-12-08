@@ -18,10 +18,10 @@
 // GGUF_STAGED_ROWS rows, a decode step's or a prompt chunk's alike: two
 // simdgroups, each staging its own GGUF_STAGED_COLUMNS columns
 // GGUF_STAGED_STEP inputs at a time over 8, 16, 32, 48 or 64 rows
-// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs two row groups of the tile of
-// half its rows in one dispatch, grid.z (ops::stagedRowGroups).
+// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs row groups of a staged
+// tile of up to GGUF_ROW_GROUP_ROWS rows each in one dispatch, grid.z (ops::stagedRowGroups).
 #define GGUF_ROW_GROUP_ROWS 64u
-#define GGUF_STAGED_ROWS (2u * GGUF_ROW_GROUP_ROWS)
+#define GGUF_STAGED_ROWS (4u * GGUF_ROW_GROUP_ROWS)
 #define GGUF_STAGED_COLUMNS 32u
 #define GGUF_STAGED_STEP 32u
 #define GGUF_STAGED_THREADS (GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * 32u)

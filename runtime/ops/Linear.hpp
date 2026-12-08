@@ -138,7 +138,8 @@ struct MatrixRowGroups final {
   uint32_t rows;   // a group's: its fragments' rows
 };
 [[nodiscard]] constexpr MatrixRowGroups matrixRowGroups(uint32_t rows) noexcept {
-  const uint32_t groups = rows > GGUF_ROW_GROUP_ROWS ? 2 : 1, each = (rows + groups - 1) / groups;
+  const uint32_t groups = rows <= GGUF_ROW_GROUP_ROWS ? 1 : (rows + GGUF_ROW_GROUP_ROWS - 1) / GGUF_ROW_GROUP_ROWS;
+  const uint32_t each = (rows + groups - 1) / groups;
   return {groups, (each + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows};
 }
 // The rows a matrix plan of `rows` rows stores: its row groups' fragments.
@@ -174,8 +175,8 @@ struct StagedRowGroups final {
   uint32_t rows = 0, groups = 0;
 };
 [[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows) noexcept {
-  return rows <= kMaximumDecodeTileRows ? StagedRowGroups{stagedGroupRows(rows), 1}
-                                        : StagedRowGroups{stagedGroupRows((rows + 1) / 2), 2};
+  const uint32_t groups = rows <= kMaximumDecodeTileRows ? 1 : (rows + kMaximumDecodeTileRows - 1) / kMaximumDecodeTileRows;
+  return {stagedGroupRows((rows + groups - 1) / groups), groups};
 }
 // The rows of the staged tile, or of its two row groups, that hold `rows`.
 [[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows) noexcept {

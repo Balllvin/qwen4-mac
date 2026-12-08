@@ -189,7 +189,7 @@ void decodeStepsRunRowGroups() {
   const Projection down = blockProjection(5120, 17408, 1), gdn = blockProjection(16640, 5120, 1);
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
     for (const Projection *p : {&down, &gdn})
-      for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U}) {
+      for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U, 192U, 256U, 257U}) {
         const LinearWorkload w{{p->outputSize, p->inputSize}, rows, LinearEpilogue::Residual};
         const LinearPlan step = gpu(family, cores, StepKind::Decode).plan(w, *p),
                          chunk = gpu(family, cores).plan(w, *p);
@@ -505,13 +505,14 @@ void ggufPlans() {
                 prefill.configuration().splits == 1 && prefill.scratchSize().partials == 0,
             "GGUF tile rows and splits");
   }
-  // The staged and matrix tiles run plans of at most 128 rows, two row groups.
-  const LinearWorkload longPrefill{{5120, 17408}, 129, LinearEpilogue::None};
+  // The staged and matrix tiles run plans of up to kMaximumStagedRows rows.
+  const LinearWorkload longPrefill{{5120, 17408}, kMaximumStagedRows + 1, LinearEpilogue::None};
   rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufStaged}, FloatOutput::BFloat16); },
-          "the staged block tile runs plans of up to 128 rows", "the staged tile took a plan past 128 rows");
+          "the staged block tile runs plans of up to " + std::to_string(kMaximumStagedRows) + " rows",
+          "the staged tile took a plan past kMaximumStagedRows rows");
   rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufMatrix}, FloatOutput::BFloat16); },
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes",
-          "the matrix tile took a plan past 128 rows");
+          "the matrix block tile takes up to row groups' rows, a group per simdgroup, a gate/up in two passes",
+          "the matrix tile took a plan past kMaximumStagedRows rows");
   rejects([&] { (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .splits = 3}, FloatOutput::BFloat16); },
           "staged block splits take whole 32-input groups", "the staged tile split K three ways");
   // The arena bound, of the shape without its formats, covers every plan on
@@ -830,10 +831,12 @@ void ggufPlans() {
   // row groups of them (int8RowGroups): not on the register tile, past the staged tile's 128 rows, or 16 splits of
   // 5120 inputs (160 groups, no multiple of 16 blocks of 4).
   for (const auto &[w, config, expected] :
-       {std::tuple{LinearWorkload{down.matrix, 16, LinearEpilogue::Residual},
-                   LinearConfig{.tile = LinearTile::GgufRegister, .decodeInt8 = true}, "runs int8 activations"},
+       {std::tuple<LinearWorkload, LinearConfig, std::string>{
+            LinearWorkload{down.matrix, 16, LinearEpilogue::Residual},
+            LinearConfig{.tile = LinearTile::GgufRegister, .decodeInt8 = true}, "runs int8 activations"},
         {LinearWorkload{down.matrix, kMaximumStagedRows + 1, LinearEpilogue::Residual},
-         LinearConfig{.tile = LinearTile::GgufStaged, .decodeInt8 = true}, "plans of up to 128 rows"},
+         LinearConfig{.tile = LinearTile::GgufStaged, .decodeInt8 = true},
+         "plans of up to " + std::to_string(kMaximumStagedRows) + " rows"},
         {LinearWorkload{{5120, 5120}, 16, LinearEpilogue::None},
          LinearConfig{.tile = LinearTile::GgufStaged, .splits = 16, .decodeInt8 = true}, "runs int8 activations"}})
     rejects([&] { (void)Linear::plan(w, config, FloatOutput::BFloat16); }, expected,
@@ -1245,7 +1248,8 @@ void producerTableContract(metal::MetalBackend &backend) {
                    recurrent = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension * 4;
     const GdnStateStrides strides{carried, recurrent, carried, GdnStateFormat::Float32};
     const metal::MetalBuffer state = allocate(backend, carried + recurrent);
-    const std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> states{state, state, state, state, state, state, state, state};
+    std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> states;
+    states.fill(state);
     GdnDecodeBuffers buffers;
     buffers.packed = allocate(backend, kRows * shape.packedWidth * 2);
     buffers.convolutionWeights = allocate(backend, shape.convolutionDimension * 4 * 2);

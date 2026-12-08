@@ -482,14 +482,12 @@ kernel void moe_combine(
 kernel void moe_combine_convolution(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *combine_residual [[buffer(3)]],
-    device const bfloat *state_in0 [[buffer(4)]], device const bfloat *state_in1 [[buffer(5)]],
-    device const bfloat *state_in2 [[buffer(6)]], device const bfloat *state_in3 [[buffer(7)]],
-    device const bfloat *state_in4 [[buffer(8)]], device const bfloat *state_in5 [[buffer(9)]],
-    device const bfloat *state_in6 [[buffer(10)]], device const bfloat *state_in7 [[buffer(11)]],
-    device const float *taps [[buffer(12)]], device const float *residual [[buffer(13)]],
-    device bfloat *output [[buffer(14)]], device const SplashLaneRows *layout [[buffer(15)]],
-    device const SplashTreeRow *tree [[buffer(16)]], device bfloat *tape [[buffer(17)]],
-    constant MoeCombineConvolutionParams &params [[buffer(18)]], uint2 group [[threadgroup_position_in_grid]],
+    device const float *taps [[buffer(4)]], device const float *residual [[buffer(5)]],
+    device bfloat *output [[buffer(6)]], device const SplashLaneRows *layout [[buffer(7)]],
+    device const SplashTreeRow *tree [[buffer(8)]], device bfloat *tape [[buffer(9)]],
+    constant MoeCombineConvolutionParams &params [[buffer(10)]],
+    constant ulong *state_tables [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint2 position [[thread_position_in_threadgroup]]) {
   constexpr int kStateRows = int(SHORT_CONVOLUTION_STATE_ROWS);
   threadgroup bfloat combined[MOE_COMBINE_CONVOLUTION_ROWS][MOE_COMBINE_CONVOLUTION_CHANNELS];
@@ -509,8 +507,7 @@ kernel void moe_combine_convolution(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!live) return;
-  device const bfloat *state_in = SPLASH_LANE_BINDING(lane, state_in0, state_in1, state_in2, state_in3, state_in4,
-                                                      state_in5, state_in6, state_in7);
+  device const bfloat *state_in = lane_address<const bfloat>(state_tables, lane);
   const auto at = [&](int t) -> bfloat {
     return t >= 0 ? combined[t][position.x] : state_in[ulong(kStateRows + t) * p.state_stride + column];
   };

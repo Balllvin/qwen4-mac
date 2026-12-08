@@ -1170,30 +1170,25 @@ DrawnTree drawTree(Random &random, uint32_t rows, uint32_t anchor) {
 // expected tokens. Expected tokens count a lane's anchor 1 and each other row
 // its estimate, in double.
 double bestAssignment(const std::vector<DrawnTree> &trees, uint32_t rows, uint32_t cap, float floor) {
-  const uint32_t lanes = static_cast<uint32_t>(trees.size());
-  std::vector<uint32_t> kept(lanes, 1);
-  double best = 0.0;
-  for (bool more = true; more;) {
-    double expected = 0.0;
-    uint32_t total = 0;
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
-      for (uint32_t row = 0; row < kept[lane]; ++row)
-        expected += row ? trees[lane].estimates[row] : 1.0;
-      total += kept[lane];
-    }
-    if (total <= rows)
-      best = std::max(best, expected);
-    more = false;
-    for (uint32_t lane = 0; lane < lanes && !more; ++lane) {
-      if (kept[lane] < std::min<uint32_t>(cap, static_cast<uint32_t>(trees[lane].tokens.size())) &&
-          trees[lane].estimates[kept[lane]] >= floor) {
-        ++kept[lane];
-        more = true;
-      } else {
-        kept[lane] = 1;
+  std::vector<double> dp(rows + 1, -1.0e30), next(rows + 1, -1.0e30);
+  dp[0] = 0.0;
+  for (const DrawnTree &tree : trees) {
+    std::fill(next.begin(), next.end(), -1.0e30);
+    const uint32_t limit = std::min<uint32_t>(cap, static_cast<uint32_t>(tree.tokens.size()));
+    double gain = 1.0;
+    for (uint32_t count = 1; count <= limit; ++count) {
+      if (count > 1) {
+        if (tree.estimates[count - 1] < floor) break;
+        gain += tree.estimates[count - 1];
       }
+      for (uint32_t total = count; total <= rows; ++total)
+        if (dp[total - count] >= 0.0)
+          next[total] = std::max(next[total], dp[total - count] + gain);
     }
+    dp.swap(next);
   }
+  double best = 0.0;
+  for (const double value : dp) best = std::max(best, value);
   return best;
 }
 

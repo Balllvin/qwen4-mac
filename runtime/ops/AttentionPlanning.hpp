@@ -287,12 +287,9 @@ inline void addKvPathCommit(metal::CommandGraph &graph, std::string (*kernel)(kv
     params.committed_tokens[lane] = committed[lane];
   }
   requireBytes(paths, uint64_t{lanes} * sizeof(uint32_t), "KV path commit paths");
-  const auto tables = laneBindings(pageTables);
-  metal::BufferList bindings;
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
-  bindings.push_back(paths);
-  graph.add(kernel(layout), std::move(bindings), params, {uint64_t{regions} * layout.kvHeads, lanes, 1},
+  graph.add(kernel(layout), {paths}, params, {uint64_t{regions} * layout.kvHeads, lanes, 1},
             {layout.headDimension, 1, 1});
+  graph.addresses(laneAddressTable(pageTables), true);
 }
 
 } // namespace splash::ops
