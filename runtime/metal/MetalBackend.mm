@@ -308,6 +308,21 @@ NSString *checkedNSString(std::string_view value, std::string_view field) {
     return result;
 }
 
+struct LibraryBundle {
+    __strong id<MTLLibrary> single = nil;
+    std::vector<__strong id<MTLLibrary>> units;
+    std::unordered_map<std::string, __strong id<MTLLibrary>> byFunction;
+
+    id<MTLLibrary> resolve(std::string_view name) const {
+        if (single) return single;
+        const auto it = byFunction.find(std::string(name));
+        if (it == byFunction.end()) {
+            throw MetalBackendError("missing Metal function: " + std::string(name));
+        }
+        return it->second;
+    }
+};
+
 id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath) {
     NSString *path = checkedNSString(metallibPath, "metallib path");
     NSError *error = nil;
@@ -331,6 +346,87 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
             errorDescription(error));
     }
     return library;
+}
+
+LibraryBundle loadLibraryBundle(id<MTLDevice> device, const std::string &metallibPath) {
+    NSString *path = checkedNSString(metallibPath, "metallib path");
+    NSError *error = nil;
+    NSData *fileData = [NSData dataWithContentsOfFile:path options:0 error:&error];
+    if (!fileData) {
+        throw MetalBackendError(
+            "unable to read metallib " + metallibPath + ": " +
+            errorDescription(error));
+    }
+    static constexpr std::string_view kSourceManifestHeader = "#SPLASH_METAL_SOURCES_V1\n";
+    if (fileData.length >= kSourceManifestHeader.size() &&
+        std::memcmp(fileData.bytes, kSourceManifestHeader.data(), kSourceManifestHeader.size()) == 0) {
+        std::string_view manifest(
+            static_cast<const char *>(fileData.bytes) + kSourceManifestHeader.size(),
+            fileData.length - kSourceManifestHeader.size());
+        const std::filesystem::path sourcesRoot =
+            std::filesystem::path(metallibPath).parent_path() / "metal-sources";
+        std::vector<std::string> relPaths;
+        size_t pos = 0;
+        while (pos < manifest.size()) {
+            const size_t nl = manifest.find('\n', pos);
+            const size_t end = nl == std::string_view::npos ? manifest.size() : nl;
+            if (end > pos) relPaths.emplace_back(manifest.substr(pos, end - pos));
+            pos = end + 1;
+        }
+        if (relPaths.empty()) {
+            throw MetalBackendError("empty Metal source manifest: " + metallibPath);
+        }
+        struct CompiledUnit {
+            __strong id<MTLLibrary> lib = nil;
+            std::string failure;
+        };
+        std::vector<CompiledUnit> compiled(relPaths.size());
+        CompiledUnit *compiledData = compiled.data();
+        const std::string *relData = relPaths.data();
+        const size_t unitCount = relPaths.size();
+        std::atomic<size_t> next{0};
+        std::atomic<size_t> *nextPtr = &next;
+        const size_t workers = std::min<size_t>(unitCount, 8);
+        dispatch_apply(workers, DISPATCH_APPLY_AUTO, ^(size_t) {
+            for (size_t i = nextPtr->fetch_add(1); i < unitCount; i = nextPtr->fetch_add(1)) {
+                @autoreleasepool {
+                    const std::filesystem::path srcPath = sourcesRoot / relData[i];
+                    NSError *readErr = nil;
+                    NSString *src = [NSString stringWithContentsOfFile:checkedNSString(srcPath.string(), "metal source path")
+                                                              encoding:NSUTF8StringEncoding
+                                                                 error:&readErr];
+                    if (!src) {
+                        compiledData[i].failure = "unable to read " + srcPath.string() + ": " + errorDescription(readErr);
+                        continue;
+                    }
+                    MTLCompileOptions *opts = [MTLCompileOptions new];
+                    opts.languageVersion = MTLLanguageVersion4_0;
+                    NSError *compileErr = nil;
+                    id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&compileErr];
+                    if (!lib) {
+                        compiledData[i].failure = "unable to compile " + relData[i] + ": " + errorDescription(compileErr);
+                        continue;
+                    }
+                    compiledData[i].lib = lib;
+                }
+            }
+        });
+        LibraryBundle bundle;
+        bundle.units.reserve(relPaths.size());
+        for (size_t i = 0; i < compiled.size(); ++i) {
+            if (!compiled[i].failure.empty()) {
+                throw MetalBackendError(compiled[i].failure);
+            }
+            bundle.units.push_back(compiled[i].lib);
+            for (NSString *fn in compiled[i].lib.functionNames) {
+                bundle.byFunction.emplace(fn.UTF8String, compiled[i].lib);
+            }
+        }
+        return bundle;
+    }
+    LibraryBundle bundle;
+    bundle.single = loadLibrary(device, metallibPath);
+    return bundle;
 }
 
 // The pipeline of function `name` of `source` at these function constants,
@@ -1367,7 +1463,7 @@ struct MetalBackend::Impl {
     __strong MTLSharedEventListener *eventListener = nil;
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
-    __strong id<MTLLibrary> library = nil;
+    LibraryBundle library;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
@@ -1485,8 +1581,8 @@ struct MetalBackend::Impl {
                 @autoreleasepool {
                     const auto started = AwakeClock::now();
                     try {
-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
-                                                                 requested[index].constants, staged);
+                        created[index].pipeline = createPipeline(device, library.resolve(requested[index].name),
+                                                                 requested[index].name, requested[index].constants, staged);
                     } catch (...) {
                         created[index].failure = std::current_exception();
                     }
@@ -2455,14 +2551,15 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     DISPATCH_QUEUE_SERIAL,
                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
 
-        impl_->library = loadLibrary(impl_->device, metallibPath);
+        impl_->library = loadLibraryBundle(impl_->device, metallibPath);
         impl_->hostStepLibraryPath =
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
         impl_->residency = std::make_shared<Residency>(
             impl_->device,
-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds);
+            impl_->newPipeline(impl_->library.resolve(Residency::kKickPipeline), Residency::kKickPipeline),
+            residencyKeepAliveSeconds);
     }
     impl_->sampleDeviceMemory();
 }

@@ -3,6 +3,7 @@ CXX := $(XCRUN) -sdk macosx clang++
 METAL := $(XCRUN) -sdk macosx metal
 METALLIB := $(XCRUN) -sdk macosx metallib
 AR := $(XCRUN) -sdk macosx ar
+HAS_XCODE_METAL := $(shell $(XCRUN) -sdk macosx -f metal >/dev/null 2>&1 && $(XCRUN) -sdk macosx -f metallib >/dev/null 2>&1 && echo 1 || echo 0)
 SYSTEM_NAME := $(shell uname -s)
 SYSTEM_ARCH := $(shell uname -m)
 VENV := .venv
@@ -105,7 +106,7 @@ platform-check:
 		echo "error: Xcode with Metal tools is required" >&2; \
 		exit 1; \
 	}
-	@for tool in clang++ metal metallib; do \
+	@for tool in clang++ $(if $(filter 1,$(HAS_XCODE_METAL)),metal metallib); do \
 		"$(XCRUN)" -sdk macosx -f "$$tool" >/dev/null 2>&1 || { \
 			echo "error: Xcode with Metal tools is required (missing $$tool)" >&2; \
 			exit 1; \
@@ -197,12 +198,20 @@ $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
+ifeq ($(HAS_XCODE_METAL),1)
 $(LIB): $(PRODUCTION_AIRS)
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
 
 $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
 		echo "warning: Metal did not build $@; awake host steps will run as plain ones" >&2; }
+else
+$(LIB): $(PRODUCTION_KERNEL_SOURCES) $(KERNEL_HEADERS) dev/tools/bundle_metal_sources.py | $(BUILD)
+	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) dev/tools/bundle_metal_sources.py --root runtime --out-dir $(BUILD)/metal-sources --manifest $@ $(PRODUCTION_KERNEL_SOURCES)
+
+$(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
+	@echo "note: Xcode metal tool unavailable; skipping optional $@"
+endif
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a

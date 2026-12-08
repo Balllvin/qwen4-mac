@@ -16,16 +16,17 @@ namespace splash::kv {
 
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving.
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
 
 [[nodiscard]] constexpr bool validFormat(Format format) noexcept {
-  return format == Format::Int8 || format == Format::BFloat16;
+  return format == Format::Int8 || format == Format::BFloat16 || format == Format::Nvfp4;
 }
 
 [[nodiscard]] constexpr std::string_view formatName(Format format) noexcept {
   switch (format) {
   case Format::Int8: return "int8";
   case Format::BFloat16: return "bf16";
+  case Format::Nvfp4: return "nvfp4";
   }
   return "invalid";
 }
@@ -37,6 +38,8 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
                             : "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major";
   case Format::BFloat16:
     return valuesTokenMajor ? "bf16_k_token_major_v_token_major" : "bf16_k_token_major_v_dimension_major";
+  case Format::Nvfp4:
+    return "nvfp4_e2m1_e4m3_g16_k_token_major_v_token_major";
   }
   return "invalid";
 }
@@ -197,6 +200,7 @@ struct Layout final {
   // block's one page, so a windowed layout has none.
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
+           (format != Format::Nvfp4 || (valuesTokenMajor && reads == Reads::SelectedBlocks && headDimension % 16 == 0)) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
@@ -255,20 +259,40 @@ struct Layout final {
     return (windowTokens + kPageTokens - 1) / kPageTokens;
   }
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
-    return format == Format::Int8 ? headDimension : 0;
+    switch (format) {
+    case Format::Int8: return headDimension;
+    case Format::Nvfp4: return 16;
+    case Format::BFloat16: return 0;
+    }
+    return 0;
   }
   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * headDimension;
   }
   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
-    return format == Format::Int8 ? uint64_t{kPageTokens} * kvHeads : 0;
+    switch (format) {
+    case Format::Int8: return uint64_t{kPageTokens} * kvHeads;
+    case Format::Nvfp4: return uint64_t{kPageTokens} * kvHeads * (headDimension / 16);
+    case Format::BFloat16: return 0;
+    }
+    return 0;
   }
   // Keys and values share one data and one scale geometry per layer page.
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
-    return elementsPerLayerPage() * (format == Format::Int8 ? 1 : 2);
+    switch (format) {
+    case Format::Int8: return elementsPerLayerPage();
+    case Format::Nvfp4: return elementsPerLayerPage() / 2;
+    case Format::BFloat16: return elementsPerLayerPage() * 2;
+    }
+    return 0;
   }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
-    return scalesPerTensorLayerPage() * sizeof(float);
+    switch (format) {
+    case Format::Int8: return scalesPerTensorLayerPage() * sizeof(float);
+    case Format::Nvfp4: return scalesPerTensorLayerPage();
+    case Format::BFloat16: return 0;
+    }
+    return 0;
   }
   // The K/V bytes of one layer's page; the index bytes are apart.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {

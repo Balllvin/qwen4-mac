@@ -31,16 +31,31 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     const uint source_place = from % SplashKvPageTokens, target_place = to % SplashKvPageTokens;
     const SplashKvPageTensors<CacheElement> source = addressing.page(page_table[from / SplashKvPageTokens]);
     const SplashKvPageTensors<CacheElement> target = addressing.page(page_table[to / SplashKvPageTokens]);
-    target.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, target_place, dimension)] =
-        source.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, source_place, dimension)];
-    target.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, target_place, dimension)] =
-        source.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, source_place, dimension)];
-    if constexpr (is_same<CacheElement, int8_t>::value) {
-      if (dimension == 0) {
-        target.key_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
-            source.key_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
-        target.value_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
-            source.value_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
+    if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
+      if (dimension < HeadDim / 2) {
+        const ulong dst_idx = ulong(target_place) * (HeadDim / 2) + dimension;
+        const ulong src_idx = ulong(source_place) * (HeadDim / 2) + dimension;
+        target.keys[dst_idx] = source.keys[src_idx];
+        target.values[dst_idx] = source.values[src_idx];
+      }
+      if (dimension < HeadDim / 16) {
+        const ulong dst_s = ulong(target_place) * (HeadDim / 16) + dimension;
+        const ulong src_s = ulong(source_place) * (HeadDim / 16) + dimension;
+        target.key_scales[dst_s] = source.key_scales[src_s];
+        target.value_scales[dst_s] = source.value_scales[src_s];
+      }
+    } else {
+      target.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, target_place, dimension)] =
+          source.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, source_place, dimension)];
+      target.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, target_place, dimension)] =
+          source.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, source_place, dimension)];
+      if constexpr (is_same<CacheElement, int8_t>::value) {
+        if (dimension == 0) {
+          target.key_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
+              source.key_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
+          target.value_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
+              source.value_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
+        }
       }
     }
   }

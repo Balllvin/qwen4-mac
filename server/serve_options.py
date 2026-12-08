@@ -709,9 +709,9 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16"),
+            choices=("int8", "bf16", "nvfp4"),
             default="int8",
-            help="target KV cache storage (default: int8); bf16 uses more memory",
+            help="target KV cache storage (default: int8); bf16 uses more memory; nvfp4 uses native E2M1+E4M3 on QSA models",
         ),
         engine=EngineArgument("--kv-format"),
     ),

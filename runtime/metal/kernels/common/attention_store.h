@@ -26,6 +26,7 @@ using namespace metal;
 // INT8; BF16 has none.
 #define SPLASH_STORE_MAXIMA_int8_t(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32)];
 #define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
+#define SPLASH_STORE_MAXIMA_SplashKvNvfp4(HeadDim) threadgroup float *maxima = nullptr;
 
 // The largest magnitude of each of the threadgroup's two values, keys' first
 // in `maxima`, values' after them: every thread's, through a maximum per
@@ -72,6 +73,27 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
   if constexpr (is_same<CacheElement, bfloat>::value) {
     slab.keys[key_index] = key;
     slab.values[value_index] = value;
+  } else if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
+    const float k_amax = splash_nvfp4_group_amax(float(key));
+    const float v_amax = splash_nvfp4_group_amax(float(value));
+    const uchar ks_byte = splash_nvfp4_encode_scale(k_amax);
+    const uchar vs_byte = splash_nvfp4_encode_scale(v_amax);
+    const float ks = splash_nvfp4_e4m3_to_float(ks_byte);
+    const float vs = splash_nvfp4_e4m3_to_float(vs_byte);
+    const uint k_nib = splash_nvfp4_encode_nibble(float(key), ks);
+    const uint v_nib = splash_nvfp4_encode_nibble(float(value), vs);
+    const uint k_hi = simd_shuffle_xor(k_nib, 1);
+    const uint v_hi = simd_shuffle_xor(v_nib, 1);
+    if ((dimension & 1u) == 0u) {
+      const ulong pair_idx = ulong(page_token) * (HeadDim / 2) + (dimension >> 1);
+      slab.keys[pair_idx] = uchar(k_nib | (k_hi << 4));
+      slab.values[pair_idx] = uchar(v_nib | (v_hi << 4));
+    }
+    if ((dimension & 15u) == 0u) {
+      const ulong scale_idx = ulong(page_token) * (HeadDim / 16) + (dimension >> 4);
+      slab.key_scales[scale_idx] = ks_byte;
+      slab.value_scales[scale_idx] = vs_byte;
+    }
   } else {
     const float2 maximum = splash_store_maxima<HeadDim>(float(key), float(value), maxima, simd_lane, simd_group);
     slab.keys[key_index] = splash_store_code(float(key), maximum.x);

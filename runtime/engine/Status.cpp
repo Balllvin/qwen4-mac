@@ -429,10 +429,16 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
       writeRopeScaling(w, cacheIdentity.ropeScaling);
     });
     w.object("kv", [&] {
+      const std::string_view quantization = kvFormat == kv::Format::Nvfp4 ? "nvfp4_e2m1_e4m3_g16"
+                                          : kvFormat == kv::Format::Int8  ? "symmetric_int8"
+                                                                          : "none";
+      const std::string_view scaleType = kvFormat == kv::Format::Nvfp4 ? "float8_e4m3"
+                                       : kvFormat == kv::Format::Int8  ? "float32"
+                                                                       : "none";
       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
           .field("format", kv::formatName(kvFormat))
-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
+          .field("quantization", quantization)
+          .field("scale_type", scaleType)
           .field("key_layout", "token_major")
           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
     });

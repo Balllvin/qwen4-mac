@@ -806,6 +806,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
   kvLayout.format = config.kvFormat;
+  if (!kvLayout.valid()) {
+    throw RuntimeResourcesError(
+        RuntimeResourceStage::Configuration,
+        config.kvFormat == kv::Format::Nvfp4
+            ? "--kv-format nvfp4 requires a block-sparse (QSA) model with head_dim divisible by 16"
+            : "invalid KV cache layout for model");
+  }
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.
   const kv::SlotFormat kvFormat(kvLayout);
