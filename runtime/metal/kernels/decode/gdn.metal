@@ -49,32 +49,45 @@ template <uint HeadDim, uint Rows> struct GdnPendingShared {
   bfloat beta[Rows];
 };
 
+// Empty pending struct for Rows == 16, where pending rows fold directly from
+// pending_tape so GdnDecodeShared<128, 16> fits <= 16 KiB (2 TGs/core).
+// For Rows == 16, cache up to 5 pending rows (keys + values = 2560 B) in TG SRAM
+// so GdnDecodeShared<128, 16> fits <= 16 KiB (2 TGs/core) while keeping common
+// accepted lengths (1..5 tokens) 100% in TG memory; longer pending paths fall
+// back to pending_tape for token >= kTapeCacheRows.
+template <uint HeadDim, uint Rows, bool KeepPending> struct GdnPendingStorage {
+  GdnPendingShared<HeadDim, Rows> storage;
+};
+template <uint HeadDim, uint Rows> struct GdnPendingStorage<HeadDim, Rows, false> {
+  static constexpr constant uint kCacheRows = 5;
+  bfloat keys[kCacheRows * HeadDim];
+  bfloat values[kCacheRows * HeadDim];
+  float decay[Rows];
+  bfloat beta[Rows];
+  uchar rows[Rows];
+};
+
 // The threadgroup operands of one value head: the rows' prepared q/k, the
-// head's v, the gates, the recurrent output rows and the rows' paths; a
-// tree's coefficients of its rows (gdn_decode_transform), whose transformed
-// queries then take the q/k rows' place; and the pending rows, which the
-// head folds into its state first. The v rows are held dimension-major, each
-// dimension's rows in turn (values[dim * Rows + row]): a tree's lanes, a lane
-// a row, read one dimension of every row from consecutive addresses, and a
-// chain one row's at a time. Measured on an M5 Pro over the 27B's and 35B's
-// GDN layers, the 8- and the 16-row kernels: 8-row chains ran 0.4-2.5%
-// faster than the base, 16-row trees 0.4-1.5% faster than with rows of
-// HeadDim values and up to 1.4% faster than with rows padded to HeadDim + 2
-// (0.3% slower in one case of eight), 8-row trees within 1.3% of either.
+// head's v (reused in-place for the recurrent output rows during scan), the
+// gates and the rows' paths; a tree's coefficients of its rows
+// (gdn_decode_transform), whose transformed queries then take the q/k rows'
+// place; and for Rows <= 8 the pending rows in threadgroup memory (Rows=16
+// folds directly from pending_tape so it stays <= 16 KiB). After scan,
+// gdn_decode_gate reuses `queries` to stage Table16 pairs.
 template <uint HeadDim, uint Rows> struct GdnDecodeShared {
   static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
                 "whole rows a simdgroup, and a lane of the simdgroup a row");
   // The rows each simdgroup holds.
   static constexpr constant uint Passes = Rows / kDecodeSimdgroups;
+  static constexpr constant bool HasPendingShared = (Rows <= SPLASH_GDN_NARROW_ROWS);
   bfloat queries[Rows * HeadDim];
   bfloat keys[Rows * HeadDim];
   bfloat values[HeadDim * Rows];
-  bfloat rows[Rows * HeadDim];
   float decay[Rows];
   bfloat beta[Rows];
   uint paths[Rows];
   float coefficients[Rows * Rows];
-  GdnPendingShared<HeadDim, Rows> pending;
+  GdnPendingStorage<HeadDim, Rows, HasPendingShared> pending;
 };
 
 // One layer's tape of one lane's step (metal/abi/GDN.h): the rows'
@@ -183,9 +196,31 @@ inline void gdn_decode_prologue(
   for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows>::Passes; ++pass) {
     const uint token = simd_group + pass * kDecodeSimdgroups;
     // Pending row `token` is the pending path's row at that depth.
-    if (token < uint(popcount(pending_path)))
-      gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
-          pending_tape, shared.pending, token, splash_path_row(pending_path, token), value_head, lane);
+    if (token < uint(popcount(pending_path))) {
+      const uint pending_row = splash_path_row(pending_path, token);
+      if constexpr (GdnDecodeShared<HeadDim, Rows>::HasPendingShared) {
+        gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
+            pending_tape, shared.pending.storage, token, pending_row, value_head, lane);
+      } else {
+        if (token < GdnPendingStorage<HeadDim, Rows, false>::kCacheRows) {
+          constexpr uint KeyWidth = KeyHeads * HeadDim;
+          constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
+          const uint k_col = value_head / (ValueHeads / KeyHeads) * HeadDim + lane;
+          const uint v_col = KeyWidth + value_head * HeadDim + lane;
+          for (uint g = 0; g < HeadDim / 32; ++g) {
+            shared.pending.keys[token * HeadDim + 32 * g + lane] =
+                pending_tape.kv[pending_row * KvWidth + k_col + 32 * g];
+            shared.pending.values[token * HeadDim + 32 * g + lane] =
+                pending_tape.kv[pending_row * KvWidth + v_col + 32 * g];
+          }
+        }
+        if (lane == 0) {
+          shared.pending.decay[token] = pending_tape.decay[pending_row * ValueHeads + value_head];
+          shared.pending.beta[token] = pending_tape.beta[pending_row * ValueHeads + value_head];
+          shared.pending.rows[token] = uchar(pending_row);
+        }
+      }
+    }
 
     // A simdgroup past the block's rows computes the block's last row again
     // and writes none of it: it reads no packed row of the next block's, or
@@ -297,21 +332,62 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
   }
 }
 
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint Rows, uint RowsInFlight>
+inline void gdn_fold_tape_rows(thread float (&state)[RowsInFlight][4],
+                               GdnTape pending_tape,
+                               threadgroup const GdnPendingStorage<HeadDim, Rows, false> &pending_meta,
+                               uint pending, uint value_head,
+                               thread const uint (&value_dim)[RowsInFlight], uint lane) {
+  constexpr uint KeyWidth = KeyHeads * HeadDim;
+  constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
+  constexpr uint CacheRows = GdnPendingStorage<HeadDim, Rows, false>::kCacheRows;
+  const uint k_base = value_head / (ValueHeads / KeyHeads) * HeadDim + lane * 4;
+  const uint v_base = KeyWidth + value_head * HeadDim;
+  for (uint token = 0; token < pending; ++token) {
+    const float d = pending_meta.decay[token];
+    const float b = float(pending_meta.beta[token]);
+    const bool cached = token < CacheRows;
+    const uint row = pending_meta.rows[token];
+    float k_val[4];
+    if (cached) {
+      threadgroup const bfloat *key = pending_meta.keys + token * HeadDim + lane * 4;
+      for (uint i = 0; i < 4; ++i) k_val[i] = float(key[i]);
+    } else {
+      const vec<bfloat, 4> k_bf = *reinterpret_cast<device const vec<bfloat, 4> *>(
+          pending_tape.kv + row * KvWidth + k_base);
+      const float4 kf = float4(k_bf);
+      for (uint i = 0; i < 4; ++i) k_val[i] = kf[i];
+    }
+    float memory[RowsInFlight];
+    for (uint r = 0; r < RowsInFlight; ++r) {
+      memory[r] = 0.0f;
+      for (uint i = 0; i < 4; ++i) {
+        state[r][i] *= d;
+        memory[r] += state[r][i] * k_val[i];
+      }
+      memory[r] = simd_sum(memory[r]);
+    }
+    device const bfloat *v_row = pending_tape.kv + row * KvWidth + v_base;
+    for (uint r = 0; r < RowsInFlight; ++r) {
+      const float v_val = cached ? float(pending_meta.values[token * HeadDim + value_dim[r]])
+                                 : float(v_row[value_dim[r]]);
+      const float delta = (v_val - memory[r]) * b;
+      for (uint i = 0; i < 4; ++i)
+        state[r][i] += k_val[i] * delta;
+    }
+  }
+}
+
 // Delta-rule recurrence over 128 state rows, four fp32 columns per lane.
 // RowsInFlight rows advance together to overlap their reductions and
 // arithmetic. The pending rows advance the incoming state to the committed
 // one, which goes to state_out; the block's `rows` rows then advance it only
-// for their outputs, which go to threadgroup memory for the gate: in turn, a
-// chain's (Tree false), or each tree row from the committed
-// state along its path, through its transformed query and its path's
-// coefficients (gdn_decode_transform). Each row of a chain preserves the
-// decay, memory, delta, update, output operation order. The next rows' state
-// is loaded before these rows' state is stored. State is the stored element:
-// float, or bfloat, widened as it is loaded and rounded to nearest even as
-// it is stored; the arithmetic is fp32 with either.
-template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State>
+// for their outputs, which overwrite each batch's `shared.values` rows in
+// place for the gate after preloading this batch's v into registers.
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State>
 inline void gdn_decode_scan(device const State *state_in,
                             device State *state_out,
+                            GdnTape pending_tape,
                             threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                             uint pending, uint rows, uint value_head,
                             uint lane, uint simd_group) {
@@ -323,6 +399,8 @@ inline void gdn_decode_scan(device const State *state_in,
   };
   threadgroup const float *transformed =
       reinterpret_cast<threadgroup const float *>(shared.queries);
+  const bool tape_fallback = !GdnDecodeShared<HeadDim, Rows>::HasPendingShared &&
+                             pending > GdnPendingStorage<HeadDim, Rows, false>::kCacheRows;
   float state[RowsInFlight][4];
   for (uint r = 0; r < RowsInFlight; ++r)
     for (uint i = 0; i < 4; ++i)
@@ -331,7 +409,60 @@ inline void gdn_decode_scan(device const State *state_in,
     uint value_dim[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r)
       value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
-    gdn_fold_rows<HeadDim, Rows, RowsInFlight>(state, shared.pending, pending, value_dim, lane);
+    if constexpr (GdnDecodeShared<HeadDim, Rows>::HasPendingShared) {
+      gdn_fold_rows<HeadDim, Rows, RowsInFlight>(state, shared.pending.storage, pending, value_dim, lane);
+    } else if (pending) {
+      constexpr uint CacheRows = GdnPendingStorage<HeadDim, Rows, false>::kCacheRows;
+      const uint cached_count = min(pending, CacheRows);
+      for (uint token = 0; token < cached_count; ++token) {
+        const float d = shared.pending.decay[token];
+        const float b = float(shared.pending.beta[token]);
+        threadgroup const bfloat *key = shared.pending.keys + token * HeadDim + lane * 4;
+        float memory[RowsInFlight];
+        for (uint r = 0; r < RowsInFlight; ++r) {
+          memory[r] = 0.0f;
+          for (uint i = 0; i < 4; ++i) {
+            state[r][i] *= d;
+            memory[r] += state[r][i] * float(key[i]);
+          }
+          memory[r] = simd_sum(memory[r]);
+        }
+        for (uint r = 0; r < RowsInFlight; ++r) {
+          const float delta = (float(shared.pending.values[token * HeadDim + value_dim[r]]) - memory[r]) * b;
+          for (uint i = 0; i < 4; ++i)
+            state[r][i] += float(key[i]) * delta;
+        }
+      }
+      if (tape_fallback) {
+        constexpr uint KeyWidth = KeyHeads * HeadDim;
+        constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
+        const uint k_base = value_head / (ValueHeads / KeyHeads) * HeadDim + lane * 4;
+        const uint v_base = KeyWidth + value_head * HeadDim;
+        for (uint token = CacheRows; token < pending; ++token) {
+          const uint row = shared.pending.rows[token];
+          const float d = shared.pending.decay[token];
+          const float b = float(shared.pending.beta[token]);
+          const vec<bfloat, 4> k_bf = *reinterpret_cast<device const vec<bfloat, 4> *>(
+              pending_tape.kv + row * KvWidth + k_base);
+          const float4 k_val = float4(k_bf);
+          float memory[RowsInFlight];
+          for (uint r = 0; r < RowsInFlight; ++r) {
+            memory[r] = 0.0f;
+            for (uint i = 0; i < 4; ++i) {
+              state[r][i] *= d;
+              memory[r] += state[r][i] * k_val[i];
+            }
+            memory[r] = simd_sum(memory[r]);
+          }
+          device const bfloat *v_row = pending_tape.kv + row * KvWidth + v_base;
+          for (uint r = 0; r < RowsInFlight; ++r) {
+            const float delta = (float(v_row[value_dim[r]]) - memory[r]) * b;
+            for (uint i = 0; i < 4; ++i)
+              state[r][i] += k_val[i] * delta;
+          }
+        }
+      }
+    }
     float upcoming[RowsInFlight][4] = {};
     if (batch + RowsInFlight < Batches) {
       for (uint r = 0; r < RowsInFlight; ++r)
@@ -341,18 +472,8 @@ inline void gdn_decode_scan(device const State *state_in,
     for (uint r = 0; r < RowsInFlight; ++r)
       for (uint i = 0; i < 4; ++i)
         state_out[base(batch, r) + i] = State(state[r][i]);
-    // A tree lane's value of each of the batch's state rows, which the path
-    // term of every row reads: the 16-row kernel reads it once a batch, which
-    // the compiler leaves in the rows' loop beside the stores of their
-    // outputs, and so runs 16-row trees 12-22% faster (an M5 Pro, the 27B's
-    // and 35B's GDN layers, one and four lanes). The 8-row kernel reads it
-    // once a row and only on the row's path. Read outside the path's
-    // condition (once a batch or once a row), its trees ran 10-20% faster on
-    // an M5 Max and 10-13% faster on an M5 Pro, but 13% slower on the M5 Pro
-    // at one lane of the 27B, and its chains 0.5% slower.
-    constexpr bool kValuesOnce = Rows == 16;
     float lane_values[RowsInFlight];
-    if constexpr (Tree && kValuesOnce)
+    if constexpr (Tree)
       for (uint r = 0; r < RowsInFlight; ++r)
         lane_values[r] = float(shared.values[value_dim[r] * Rows + lane % Rows]);
     for (uint token = 0; token < Rows; ++token) {
@@ -360,17 +481,12 @@ inline void gdn_decode_scan(device const State *state_in,
         break;
       float result[RowsInFlight];
       if constexpr (Tree) {
-        // The path's terms, a lane per row of the block, beside the
-        // committed state's product with the transformed query.
         threadgroup const float *query = transformed + token * HeadDim + lane * 4;
         const uint row = lane % Rows;
         const bool on_path = lane < Rows && (shared.paths[token] >> row & 1);
         const float coefficient = shared.coefficients[token * Rows + row];
         for (uint r = 0; r < RowsInFlight; ++r) {
-          if constexpr (kValuesOnce)
-            result[r] = on_path ? coefficient * lane_values[r] : 0.0f;
-          else
-            result[r] = on_path ? coefficient * float(shared.values[value_dim[r] * Rows + row]) : 0.0f;
+          result[r] = on_path ? coefficient * lane_values[r] : 0.0f;
           for (uint i = 0; i < 4; ++i)
             result[r] += state[r][i] * query[i];
           result[r] = simd_sum(result[r]);
@@ -392,9 +508,7 @@ inline void gdn_decode_scan(device const State *state_in,
         }
         for (uint r = 0; r < RowsInFlight; ++r) {
           const float delta =
-              (float(shared.values[value_dim[r] * Rows + token]) -
-               memory[r]) *
-              b;
+              (float(shared.values[value_dim[r] * Rows + token]) - memory[r]) * b;
           result[r] = 0.0f;
           for (uint i = 0; i < 4; ++i) {
             state[r][i] += float(key[i]) * delta;
@@ -405,7 +519,7 @@ inline void gdn_decode_scan(device const State *state_in,
       }
       if (lane == 0) {
         for (uint r = 0; r < RowsInFlight; ++r)
-          shared.rows[token * HeadDim + value_dim[r]] = bfloat(result[r]);
+          shared.values[value_dim[r] * Rows + token] = bfloat(result[r]);
       }
     }
     for (uint r = 0; r < RowsInFlight; ++r)
@@ -492,7 +606,7 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                             device const bfloat *packed,
                             device const W *norm_weight, device bfloat *hidden,
                             bool tiled, bool sigmoid_gate, uint value_head, uint lane,
-                            uint token) {
+                            uint token, bool write_table) {
 #pragma clang fp reassociate(off)
   constexpr uint Groups = HeadDim / 32;
   constexpr uint ZOffset = ConvDim;
@@ -507,7 +621,7 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
     const uint dim = 32 * g + lane;
     gate[g] = packed[token * PackedWidth + ZOffset + value_head * HeadDim + dim];
     weight[g] = norm_weight[dim];
-    value[g] = float(shared.rows[token * HeadDim + dim]);
+    value[g] = float(shared.values[dim * Rows + token]);
   }
   float total = 0.0f;
   for (uint g = 0; g < Groups; ++g)
@@ -521,7 +635,8 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
     const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
                                 (1.0f + fast::exp2(-1.44269504089f * z)));
     hidden[hidden_base + dim] = gated;
-    shared.rows[token * HeadDim + dim] = gated;
+    if (write_table)
+      shared.queries[token * HeadDim + dim] = gated;
   }
 }
 
@@ -580,12 +695,12 @@ inline void gdn_decode_batch_phase(
       rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (gdn_decode_chain(shared, rows, lane)) {
-    gdn_decode_scan<HeadDim, Rows, RowsInFlight, false, State>(state_in, state_out, shared, pending, rows,
-                                                               group.x, lane, simd_group);
+    gdn_decode_scan<KeyHeads, ValueHeads, HeadDim, Rows, RowsInFlight, false, State>(
+        state_in, state_out, pending_tape, shared, pending, rows, group.x, lane, simd_group);
   } else {
     gdn_decode_transform<HeadDim, Rows>(shared, rows, lane, simd_group);
-    gdn_decode_scan<HeadDim, Rows, RowsInFlight, true, State>(state_in, state_out, shared, pending, rows,
-                                                              group.x, lane, simd_group);
+    gdn_decode_scan<KeyHeads, ValueHeads, HeadDim, Rows, RowsInFlight, true, State>(
+        state_in, state_out, pending_tape, shared, pending, rows, group.x, lane, simd_group);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // The gate and the table need no barrier past here: a simdgroup's rows
@@ -597,7 +712,7 @@ inline void gdn_decode_batch_phase(
       return;
     gdn_decode_gate<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows>(
         shared, packed, gdn_norm_weight, lane_hidden, tiled,
-        (params.flags & GDN_SIGMOID_GATE) != 0, group.x, lane, token);
+        (params.flags & GDN_SIGMOID_GATE) != 0, group.x, lane, token, table != nullptr);
     if (table) {
       // Each group owns this head for the block's rows; each simdgroup
       // writes the table of the row it just gated, in the table tile that
@@ -612,7 +727,7 @@ inline void gdn_decode_batch_phase(
         const uint local = token * HeadDim + g * 64 + 2 * lane;
         Table::write(table + ulong(tile) * ValueWidth * gguf_sg::kRows,
                      sums + ulong(tile) * Table::sums_per_tile(ValueWidth), ValueWidth,
-                     column / 64, row % gguf_sg::kRows, lane, shared.rows[local], shared.rows[local + 1]);
+                     column / 64, row % gguf_sg::kRows, lane, shared.queries[local], shared.queries[local + 1]);
       }
     }
   }

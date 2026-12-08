@@ -72,6 +72,7 @@ MetalBuffer bfloatBuffer(MetalBackend &backend, uint64_t count, uint32_t seed, c
 
 struct Layer final {
   MetalBuffer queries;
+  MetalBuffer output;
   std::vector<MetalBuffer> keys;
   std::vector<MetalBuffer> values;
   MetalBuffer queryKeys;
@@ -134,6 +135,7 @@ int main(int argc, char **argv) {
       for (uint32_t layer = 0; layer < layers; ++layer) {
         Layer &l = stream[layer];
         l.queries = bfloatBuffer(backend, queryBytes / 2, layer * 31 + lanes, "draft queries");
+        l.output = bfloatBuffer(backend, uint64_t{lanes} * kRows * shape.attentionSize, layer * 37 + lanes, "draft output");
         for (uint32_t lane = 0; lane < kLanes; ++lane) {
           // Lanes past the step's bind its last lane's rings, as the cycle's do.
           if (lane < lanes) {
@@ -156,8 +158,10 @@ int main(int argc, char **argv) {
         const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
         CommandGraph graph;
         for (const Layer &l : stream)
-          DraftAttention::addDecode(graph, {l.queries, l.keys, l.values, l.queryKeys, l.queryValues}, cacheLengths,
-                                    plan);
+          DraftAttention::addDecode(graph,
+                                    {l.queries, l.keys, l.values, l.queryKeys, l.queryValues,
+                                     splits == 1 ? l.output : MetalBuffer{}},
+                                    cacheLengths, plan);
         graphs.push_back(std::move(graph));
       }
       // Every split count each round, after a warm-up of at least half a

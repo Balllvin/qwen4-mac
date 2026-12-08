@@ -52,6 +52,7 @@ inline constexpr bool draft_heads_compiled(uint32_t query_heads, uint32_t kv_hea
 #define SPLASH_DRAFT_CONVOLUTION_STAGES 2u
 #define SPLASH_DRAFT_CONVOLUTION_TAPS 2u
 #define SPLASH_DRAFT_CONVOLUTION_GROUP 16u
+#define SPLASH_DRAFT_MAX_FUSED_RMS_WIDTH 4096u
 inline constexpr uint32_t draft_dynamic_width(uint32_t hidden) {
   return SPLASH_DRAFT_CONVOLUTION_STAGES * SPLASH_DRAFT_CONVOLUTION_TAPS *
          (hidden / SPLASH_DRAFT_CONVOLUTION_GROUP);

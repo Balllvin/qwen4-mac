@@ -175,6 +175,33 @@ void DraftAttention::addConvolution(metal::CommandGraph &graph,
             params, {groups, lanes, 1});
 }
 
+void DraftAttention::addConvolutionResidualRms(metal::CommandGraph &graph,
+                                               DraftConvolutionBuffers buffers,
+                                               metal::MetalBuffer normWeight,
+                                               metal::MetalBuffer normalized,
+                                               const DraftAttentionPlan &plan) {
+  const auto shape = plan.shape();
+  if (shape.hiddenSize > SPLASH_DRAFT_MAX_FUSED_RMS_WIDTH || shape.hiddenSize % 4)
+    throw std::invalid_argument("draft convolution residual RMS exceeds fused width");
+  const auto workspace = plan.workspace();
+  const uint32_t lanes = plan.lanes();
+  requireBytes(buffers.input, workspace.convolutionBytes, "draft convolution input");
+  requireBytes(buffers.output, workspace.convolutionBytes, "draft convolution output");
+  requireBytes(buffers.residual, workspace.convolutionBytes, "draft convolution residual");
+  requireBytes(buffers.dynamic, uint64_t{lanes} * kRows * shape.dynamicSize * 2, "draft dynamic convolution");
+  requireBytes(buffers.weights,
+               uint64_t{SPLASH_DRAFT_CONVOLUTION_STAGES} * SPLASH_DRAFT_CONVOLUTION_TAPS * shape.hiddenSize * 2,
+               "draft convolution weight");
+  requireBytes(normWeight, uint64_t{shape.hiddenSize} * 2, "draft norm weight");
+  requireBytes(normalized, workspace.convolutionBytes, "draft normalized output");
+  const DraftConvBatchParams params{1, shape.hiddenSize};
+  graph.add("draft_conv_residual_rms",
+            {std::move(buffers.input), std::move(buffers.dynamic), std::move(buffers.weights),
+             std::move(buffers.residual), std::move(buffers.output), std::move(normWeight),
+             std::move(normalized)},
+            params, {kRows, lanes, 1}, {kThreads, 1, 1});
+}
+
 void DraftAttention::addPrepare(metal::CommandGraph &graph,
                                 DraftPrepareBuffers buffers,
                                 const DraftAttentionPlan &plan) {
@@ -232,6 +259,13 @@ void DraftAttention::addDecode(
   bindings.push_back(buffers.queryValues);
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
+  if (plan.splits() == 1 && buffers.output) {
+    requireBytes(buffers.output, queryRowsBytes(plan), "draft attention output");
+    bindings.push_back(buffers.output);
+    graph.add(kernelName("draft_attention_bf16_single", shape) + (shape.causal ? "_causal" : ""),
+              std::move(bindings), params, {groups, lanes, 1});
+    return;
+  }
   graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
             params,
             {groups, lanes, plan.splits()});

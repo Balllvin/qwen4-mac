@@ -179,6 +179,49 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
   weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
 }
 
+// 1-stream-per-TG no-inject norm: grid {rows, kStreams, 1}, 256 threads.
+// Each TG processes one stream independently in exact hyper_norm_loaded_row order.
+template <uint kNormHidden, bool kCombines>
+inline void hyper_norm_noinj_stream_row(device float *streams, device const float *norm,
+                                        device bfloat *normalized, device const float *weights,
+                                        device const bfloat *branch, constant HyperConnectionParams &p,
+                                        uint row, uint q, uint tid, uint lane, uint sg,
+                                        threadgroup float *scratch) {
+  constexpr uint kNormValues = kNormHidden / kRowThreads;
+  static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
+  if (row >= p.rows || q >= kStreams) return;
+  const uint width = kStreams * kNormHidden;
+  device float *x = streams + ulong(row) * width + q * kNormHidden;
+  float mine[kNormValues];
+  for (uint i = 0; i < kNormValues; ++i) mine[i] = x[tid + i * kRowThreads];
+  if (kCombines) {
+    const float w = weights[row * kStreams + q];
+    for (uint i = 0; i < kNormValues; ++i) {
+      const float b = float(branch[ulong(row) * kNormHidden + tid + i * kRowThreads]);
+      mine[i] = hyper_combined(mine[i], b, w);
+      x[tid + i * kRowThreads] = mine[i];
+    }
+  }
+  float sum = 0.0f;
+  for (uint i = 0; i < kNormValues; ++i) sum += mine[i] * mine[i];
+  sum = simd_sum(sum);
+  if (lane == 0) scratch[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float total = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[g];
+    scratch[0] = rsqrt(total / kNormHidden + kRmsEpsilon);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float scale = scratch[0];
+  device bfloat *out = normalized + ulong(row) * width + q * kNormHidden;
+  device const float *n = norm + q * kNormHidden;
+  for (uint i = 0; i < kNormValues; ++i) {
+    const uint c = tid + i * kRowThreads;
+    out[c] = bfloat(mine[i] * scale * n[c]);
+  }
+}
+
 // Bindings: the streams, the norm, the injection weights, the normalized
 // rows, the mix's weights (combining, the mix before's until it writes its
 // own) and the branch a combining pair adds (any buffer for the rest).
@@ -204,6 +247,14 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
     threadgroup float scales[kStreams];                                                                           \
     hyper_norm_quarter_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row,          \
                                              thread_id, lane, simdgroup, scratch, scales);                        \
+  }                                                                                                               \
+  kernel void name##_noinj_streams_##hidden(                                                                      \
+      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                      \
+      uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
+    threadgroup float scratch[kSimdgroups];                                                                       \
+    hyper_norm_noinj_stream_row<hidden, combines>(streams, norm, normalized, weights, branch, p, group.x,         \
+                                                  group.y, tid, lane, sg, scratch);                               \
   }
 #define HYPER_NORM_KERNELS(hidden)                                                                              \
   HYPER_NORM_KERNEL_PAIR(hyper_connection_norm, hidden, false)                                                  \

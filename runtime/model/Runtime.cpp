@@ -2243,8 +2243,10 @@ struct Runtime::Impl {
       addRopeTables(draft, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, width), width * kDecodeRows,
                     {}, {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
                     decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
+      const uint32_t draftEmbedRows =
+          width == 1 && draftModel.hasMaskEmbedding() ? 1u : width * kDraftRows;
       targetModel->addDraftEmbedding(draft, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, width),
-                                     decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width * kDraftRows);
+                                     decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), draftEmbedRows);
       draftModel.addMaskRows(draft, decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
       encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
                             std::span(proposals).first(width), step, 0.0F);
@@ -4293,9 +4295,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->addRopeTables(draft, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
                          width * kDecodeRows, {}, {}, impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
                          impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
+    const uint32_t draftEmbedRows =
+        width == 1 && impl_->draftModel.hasMaskEmbedding() ? 1u : width * kDraftRows;
     impl_->targetModel->addDraftEmbedding(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftInputTokens, width),
                                          impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width),
-                                         width * kDraftRows);
+                                         draftEmbedRows);
     impl_->draftModel.addMaskRows(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor);

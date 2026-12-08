@@ -1649,6 +1649,50 @@ int main(int argc, char **argv) {
       for (const auto &[vocabulary, pad] : {std::pair{200058U, 6U}, std::pair{1003U, 21U}})
         for (const uint32_t lanes : {1U, kLanes})
           chainCase(backend, vocabulary, lanes, shards, {}, pad);
+    // BF16 draft logits: exact top-16 match against CPU BF16 ordering across
+    // aligned and misaligned vocabularies, subsets, and padded strides.
+    for (const auto &[vocabulary, tokens, pad] :
+         {std::tuple{200058U, DraftVocabulary{}, 6U}, std::tuple{248320U, DraftVocabulary{148288, 248000}, 0U},
+          std::tuple{1003U, DraftVocabulary{517, 1003}, 21U}, std::tuple{249U, DraftVocabulary{}, 0U}}) {
+      for (const uint32_t shards : {2U, kMostShards})
+        for (const uint32_t lanes : {1U, kLanes}) {
+          Random random(0xbf16beefULL + vocabulary + lanes * 17 + shards * 53);
+          const uint32_t columns = tokens.columns(vocabulary);
+          const std::array patterns{Pattern::Peaked, Pattern::Uniform, Pattern::Ties, Pattern::Sparse};
+          Fixture fp32 = makeFixture(backend, vocabulary, lanes, random, patterns, 0.1F, tokens, pad);
+          fp32.shards = shards;
+          const uint64_t logitElements = uint64_t{lanes} * kRows * fp32.stride;
+          MetalBuffer bf16Logits = allocate(backend, logitElements * sizeof(uint16_t));
+          const auto *src = static_cast<const float *>(fp32.logits.contents());
+          auto *dst = static_cast<uint16_t *>(bf16Logits.contents());
+          for (uint64_t i = 0; i < logitElements; ++i) dst[i] = floatToBf16(src[i]);
+          DraftSelectorBuffers bf16Buffers = fp32.buffers;
+          bf16Buffers.logits = bf16Logits;
+          std::vector<DraftTreeLane> trees;
+          for (uint32_t lane = 0; lane < lanes; ++lane) trees.push_back({random.next() % vocabulary, kBlock - 1, 0, 1});
+          CommandGraph graph;
+          DraftSelector(vocabulary).add(graph, bf16Buffers, fp32.codebooks, tokens, fp32.stride, trees, shards, 0.0F,
+                                        FloatOutput::BFloat16);
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          for (uint32_t lane = 0; lane < lanes; ++lane) {
+            for (uint32_t position = 0; position < kPositions; ++position) {
+              const uint64_t rowStart = (uint64_t{lane} * kRows + position + 1) * fp32.stride;
+              std::vector<float> bf16Row(columns);
+              for (uint32_t c = 0; c < columns; ++c) bf16Row[c] = bf16ToFloat(dst[rowStart + c]);
+              const auto expected = referenceTop16(bf16Row.data(), columns);
+              for (uint32_t rank = 0; rank < kCandidates; ++rank) {
+                const uint32_t id = fp32.candidates(lane)[position * kCandidates + rank];
+                const float value = fp32.unary(lane)[position * kCandidates + rank];
+                if (rank < expected.size())
+                  require(id == tokens.token(expected[rank]) && value == bf16Row[expected[rank]],
+                          "bf16 draft top-16 candidates differ from reference");
+                else
+                  require(id == 0xFFFFFFFFU && value == -INFINITY, "bf16 draft top-16 padding lost sentinel");
+              }
+            }
+          }
+        }
+    }
     treesMatchTheReference(backend, 0.0F);
     treesMatchTheReference(backend, 30.0F);
     stopTokensEndTrees(backend);

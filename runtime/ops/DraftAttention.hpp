@@ -87,6 +87,9 @@ struct DraftDecodeAttentionBuffers final {
   std::span<const metal::MetalBuffer> persistentValues;
   metal::MetalBuffer queryKeys;
   metal::MetalBuffer queryValues;
+  // Optional non-aliasing output buffer; when provided at splits == 1, the
+  // single-split kernel normalizes directly into `output` and skips reduce.
+  metal::MetalBuffer output{};
 };
 
 class DraftAttention final {
@@ -99,6 +102,14 @@ public:
                              DraftConvolutionBuffers buffers,
                              const DraftAttentionPlan &plan,
                              DraftConvolutionStage stage);
+  // Fused Residual-stage draft convolution followed immediately by a plain
+  // BF16 RMS norm: writes both `buffers.output` (residual sum) and
+  // `normalized` (RMS-normalized output) in one dispatch.
+  static void addConvolutionResidualRms(metal::CommandGraph &graph,
+                                        DraftConvolutionBuffers buffers,
+                                        metal::MetalBuffer normWeight,
+                                        metal::MetalBuffer normalized,
+                                        const DraftAttentionPlan &plan);
   static void addPrepare(metal::CommandGraph &graph,
                          DraftPrepareBuffers buffers,
                          const DraftAttentionPlan &plan);

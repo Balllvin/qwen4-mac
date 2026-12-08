@@ -56,7 +56,8 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                         const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
-                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
+                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
+                        FloatOutput logitsType) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
   if (shards < 2 || shards > kMostShards || (shards & (shards - 1)))
@@ -109,7 +110,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   const uint64_t queryRows = uint64_t{count} * SPLASH_DRAFT_QUERY_ROWS;
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
-  requireBytes(buffers.logits, queryRows * stride * sizeof(float), "draft logits");
+  const uint64_t logitElementBytes = logitsType == FloatOutput::BFloat16 ? sizeof(uint16_t) : sizeof(float);
+  requireBytes(buffers.logits, queryRows * stride * logitElementBytes, "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
@@ -129,7 +131,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeDraws, treeRows * SPLASH_TREE_CHILDREN, "draft tree draw");
   requireBytes(buffers.treeNext, treeRows * SPLASH_DRAFT_CANDIDATES * sizeof(float), "draft tree next");
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
-  graph.add("draft_select_top16_sharded",
+  graph.add(logitsType == FloatOutput::BFloat16 ? "draft_select_top16_sharded_bf16" : "draft_select_top16_sharded",
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             params, {uint64_t{count} * kPositions * shards, 1, 1});
   graph.add("draft_select_edges",

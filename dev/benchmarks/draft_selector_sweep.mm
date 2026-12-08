@@ -91,6 +91,19 @@ MetalBuffer logitRows(MetalBackend &backend, uint64_t rows, uint32_t stride, uin
   return buffer;
 }
 
+MetalBuffer logitRowsBf16(MetalBackend &backend, const MetalBuffer &fp32, uint64_t rows, uint32_t stride) {
+  const uint64_t count = rows * stride;
+  MetalBuffer buffer = backend.allocateBuffer(count * sizeof(uint16_t), BufferStorage::Shared, "draft logits bf16");
+  const auto *src = static_cast<const float *>(fp32.contents());
+  auto *dst = static_cast<uint16_t *>(buffer.contents());
+  for (uint64_t i = 0; i < count; ++i) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &src[i], sizeof(bits));
+    dst[i] = static_cast<uint16_t>(bits >> 16);
+  }
+  return buffer;
+}
+
 MetalBuffer bfloatRows(MetalBackend &backend, uint64_t count, uint64_t seed, const char *label) {
   MetalBuffer buffer = backend.allocateBuffer(count * sizeof(uint16_t), BufferStorage::Shared, label);
   auto *values = static_cast<uint16_t *>(buffer.contents());
@@ -132,11 +145,12 @@ int main(int argc, char **argv) {
   try {
     if (argc < 2)
       throw std::invalid_argument("usage: draft-selector-sweep METALLIB [--lanes L,...] [--shards S,...] "
-                                  "[--tokens N] [--stride N] [--repeats N] [--rounds N]");
+                                  "[--tokens N] [--stride N] [--repeats N] [--rounds N] [--dtype fp32|bf16]");
     std::vector<uint32_t> laneCounts{1, 2, 4, 8};
     std::vector<uint32_t> shardCounts;
     for (uint32_t shards = 2; shards <= SPLASH_DRAFT_SAMPLING_MOST_SHARDS; shards *= 2) shardCounts.push_back(shards);
     uint32_t tokens = 200058, stride = 200064, repeats = 4, rounds = 15;
+    FloatOutput dtype = FloatOutput::BFloat16;
     for (int index = 2; index < argc; index += 2) {
       const std::string option = argv[index];
       if (index + 1 >= argc) throw std::invalid_argument(option + " takes a value");
@@ -147,6 +161,11 @@ int main(int argc, char **argv) {
       else if (option == "--stride") stride = static_cast<uint32_t>(std::stoul(value));
       else if (option == "--repeats") repeats = static_cast<uint32_t>(std::stoul(value));
       else if (option == "--rounds") rounds = static_cast<uint32_t>(std::stoul(value));
+      else if (option == "--dtype") {
+        if (value == "fp32") dtype = FloatOutput::Float32;
+        else if (value == "bf16") dtype = FloatOutput::BFloat16;
+        else throw std::invalid_argument("unknown --dtype " + value);
+      }
       else throw std::invalid_argument("unknown option " + option);
     }
     for (const uint32_t lanes : laneCounts)
@@ -159,7 +178,8 @@ int main(int argc, char **argv) {
     const KernelCalibration calibration = KernelCalibration::of(device);
     const uint32_t cores = calibration.cores;
     std::cout << "device " << device.deviceName << ", " << cores << " GPU cores, " << tokens << " tokens in rows of "
-              << stride << ", " << repeats << " selections a command, " << rounds << " rounds\n";
+              << stride << " (" << (dtype == FloatOutput::BFloat16 ? "bf16" : "fp32") << "), " << repeats
+              << " selections a command, " << rounds << " rounds\n";
 
     const DraftSelector selector(tokens);
     const DraftCodebooks codebooks{bfloatRows(backend, uint64_t{tokens} * kRank, 1, "draft predecessor codebook"),
@@ -168,9 +188,13 @@ int main(int argc, char **argv) {
       const DraftSelectorWorkspace workspace = DraftSelector::workspace(lanes * kPositions);
       const uint64_t treeRows = uint64_t{lanes} * kBlock;
       std::vector<DraftSelectorBuffers> selections;
-      for (uint32_t repeat = 0; repeat < repeats; ++repeat)
+      for (uint32_t repeat = 0; repeat < repeats; ++repeat) {
+        MetalBuffer fp32 = logitRows(backend, uint64_t{lanes} * kRows, stride, tokens, uint64_t{lanes} * 131 + repeat);
+        MetalBuffer logits = dtype == FloatOutput::BFloat16
+                                 ? logitRowsBf16(backend, fp32, uint64_t{lanes} * kRows, stride)
+                                 : std::move(fp32);
         selections.push_back(
-            {logitRows(backend, uint64_t{lanes} * kRows, stride, tokens, uint64_t{lanes} * 131 + repeat),
+            {std::move(logits),
              zeroed(backend, workspace.partialIdsBytes, "draft selector partial id"),
              zeroed(backend, workspace.partialValuesBytes, "draft selector partial value"),
              zeroed(backend, workspace.candidatesBytes, "draft candidate"),
@@ -186,6 +210,7 @@ int main(int argc, char **argv) {
              zeroed(backend, treeRows * kCandidates * sizeof(float), "draft tree next"),
              zeroed(backend, treeRows * sizeof(float), "draft tree cap"),
              {}, {}, {}, {}});
+      }
       std::vector<DraftTreeLane> trees;
       for (uint32_t lane = 0; lane < lanes; ++lane) trees.push_back({lane + 1, kBlock - 1, 0, kChildren});
       const uint32_t chosen = DraftSelector::shards(lanes, cores, calibration.draft.topThreadgroupsPerFourCores);
@@ -202,9 +227,10 @@ int main(int argc, char **argv) {
         params.shards = shards;
         for (uint32_t lane = 0; lane < lanes; ++lane) params.anchor[lane] = trees[lane].anchor;
         for (const DraftSelectorBuffers &buffers : selections) {
-          top.add("draft_select_top16_sharded", {buffers.logits, buffers.partialIds, buffers.partialValues}, params,
+          top.add(dtype == FloatOutput::BFloat16 ? "draft_select_top16_sharded_bf16" : "draft_select_top16_sharded",
+                  {buffers.logits, buffers.partialIds, buffers.partialValues}, params,
                   {uint64_t{lanes} * kPositions * shards, 1, 1});
-          selector.add(whole, buffers, codebooks, {}, stride, trees, shards);
+          selector.add(whole, buffers, codebooks, {}, stride, trees, shards, 0.0F, dtype);
         }
         graphs.push_back(std::move(top));
         graphs.push_back(std::move(whole));

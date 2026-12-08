@@ -217,11 +217,12 @@ kernel void draft_context_window_commit(
 // online softmax over its tiles, the last split adds the eight current rows,
 // and the unnormalized fp32 accumulator with its row maxima and sums lands in
 // `partial` for the fixed-order reduce.
-template <bool Causal>
+template <bool Causal, uint QHeads = 0, bool Direct = false>
 inline void draft_attention_split_phase(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
     device bfloat *query_keys, device bfloat *query_values,
-    device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
+    device float *partial, device bfloat *direct_output, uint query_group,
+    uint value_stride, uint cache_length, uint split, uint splits,
     threadgroup float *score_storage, threadgroup float *row_max,
     threadgroup float *row_sum, threadgroup float *previous_scale,
     uint thread_index, uint lane, uint simd_group) {
@@ -457,6 +458,23 @@ inline void draft_attention_split_phase(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  if constexpr (Direct) {
+    auto accumulator =
+        tensor(score_storage, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+    running.store(accumulator.slice<D, M>(0, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint Chunk = D / 8;
+    uint row = thread_index / 8;
+    uint dim = (thread_index % 8) * Chunk;
+    float total = row_sum[row];
+    uint proposal_row = row % Rows;
+    uint query_head = query_group * (M / Rows) + row / Rows;
+    device bfloat *destination =
+        direct_output + (proposal_row * QHeads + query_head) * D + dim;
+    for (uint i = 0; i < Chunk; ++i)
+      destination[i] = bfloat(score_storage[row * D + dim + i] / total);
+    return;
+  }
   auto accumulator =
       tensor(partial, dextents<int, 2>{D, M}, array<int, 2>{1, D});
   running.store(accumulator.slice<D, M>(0, 0));
@@ -527,6 +545,67 @@ kernel void draft_conv(device const bfloat *input [[buffer(0)]],
                    params.hidden, group.x, thread_index);
 }
 
+// Fused residual-stage draft convolution followed immediately by the next
+// block's plain BF16 RMS norm: computes residual-conv once in registers, stores
+// both out_residual and threadgroup stage, and reduces the exact column-stride
+// sum of squares (row_squares) for bit-exact equivalence with draft_conv +
+// norm_rms / norm_rms_staged. Grid {SPLASH_DRAFT_QUERY_ROWS, lanes, 1}, threads {256, 1, 1}.
+kernel void draft_conv_residual_rms(
+    device const bfloat4 *input [[buffer(0)]],
+    device const bfloat *dynamic [[buffer(1)]],
+    device const bfloat4 *base [[buffer(2)]],
+    device const bfloat4 *residual [[buffer(3)]],
+    device bfloat4 *out_residual [[buffer(4)]],
+    device const bfloat4 *norm_weight [[buffer(5)]],
+    device bfloat4 *out_normalized [[buffer(6)]],
+    constant DraftConvBatchParams &params [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Threads = 256u;
+  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
+  constexpr uint Taps = SPLASH_DRAFT_CONVOLUTION_TAPS;
+  const uint hidden = params.hidden;
+  const uint vectors = hidden / 4u;
+  const uint conv_groups = hidden / SPLASH_DRAFT_CONVOLUTION_GROUP;
+  const uint dynamic_width = draft_dynamic_width(hidden);
+  const uint row = group.x, batch = group.y;
+  const ulong row_vec = (ulong(batch) * Rows + row) * vectors;
+  const ulong prev_vec = (ulong(batch) * Rows + row - 1u) * vectors;
+  const ulong dyn_row = (ulong(batch) * Rows + row) * dynamic_width;
+  device const bfloat4 *in_cur = input + row_vec;
+  device const bfloat4 *in_prev = input + prev_vec;
+  device const bfloat4 *base0 = base + Taps * vectors;
+  device const bfloat4 *base1 = base + (Taps + 1u) * vectors;
+  device const bfloat4 *res = residual + row_vec;
+  device bfloat4 *out_res = out_residual + row_vec;
+  device bfloat4 *out_norm = out_normalized + row_vec;
+
+  threadgroup bfloat stage[SPLASH_DRAFT_MAX_FUSED_RMS_WIDTH];
+  threadgroup float reductions[8];
+  threadgroup bfloat4 *stage4 = reinterpret_cast<threadgroup bfloat4 *>(stage);
+
+  for (uint v = thread_index; v < vectors; v += Threads) {
+    const uint conv_group = (v * 4u) / SPLASH_DRAFT_CONVOLUTION_GROUP;
+    const float dyn0 = float(dynamic[dyn_row + Taps * conv_groups + conv_group]);
+    float4 value = float4(in_cur[v]) * (float4(base0[v]) + dyn0);
+    if (row > 0u) {
+      const float dyn1 = float(dynamic[dyn_row + (Taps + 1u) * conv_groups + conv_group]);
+      value += float4(in_prev[v]) * (float4(base1[v]) + dyn1);
+    }
+    value += float4(res[v]);
+    const bfloat4 rounded = bfloat4(value);
+    out_res[v] = rounded;
+    stage4[v] = rounded;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float sum = row_squares((threadgroup const bfloat *)stage, hidden, thread_index);
+  const float inverse = rms_inverse_of_sums(sum, hidden, reductions, thread_index, lane, simd_group);
+  for (uint v = thread_index; v < vectors; v += Threads)
+    out_norm[v] = bfloat4((float4(stage4[v]) * inverse) * float4(norm_weight[v]));
+}
+
 template <uint QHeads, uint KVHeads>
 inline void draft_attention_qkv_body(
     device const bfloat *proposal_qkv, device bfloat *queries,
@@ -582,12 +661,12 @@ SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_QKV_PAIR)
 // live ring tiles of its group's KV head and the last one adds the eight
 // current rows. Partials follow the grouped queries in the same allocation,
 // one 32 x 130 fp32 block per (lane, query group, split).
-template <uint QHeads, uint KVHeads, bool Causal>
+template <uint QHeads, uint KVHeads, bool Causal, bool Direct = false>
 inline void draft_attention_split_body(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
     device bfloat *query_keys, device bfloat *query_values,
-    constant DraftAttentionBatchParams &params, uint3 group,
-    uint thread_index, uint lane, uint simd_group,
+    device bfloat *direct_output, constant DraftAttentionBatchParams &params,
+    uint3 group, uint thread_index, uint lane, uint simd_group,
     threadgroup float *workspace) {
   constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, AttentionN = 128;
   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
@@ -605,13 +684,14 @@ inline void draft_attention_split_body(
                                        params.lanes * Rows * Attention) +
       ((batch * Groups + group.x) * params.splits + group.z) *
           PartialFloats;
-  draft_attention_split_phase<Causal>(
+  draft_attention_split_phase<Causal, QHeads, Direct>(
       queries + batch * Rows * Attention + group.x * AttentionM * HeadDim,
       keys + kv_head * Window * HeadDim, values + kv_head * Window * HeadDim,
       query_keys + batch * KVHeads * Rows * HeadDim + kv_head * Rows * HeadDim,
       query_values + batch * KVHeads * HeadDim * Rows +
           kv_head * Rows * HeadDim,
-      partials, params.value_stride, params.cache_length[batch], group.z, params.splits,
+      partials, Direct ? direct_output + batch * Rows * Attention : nullptr, group.x,
+      params.value_stride, params.cache_length[batch], group.z, params.splits,
       workspace, workspace + AttentionM * AttentionN,
       workspace + AttentionM * AttentionN + AttentionM,
       workspace + AttentionM * AttentionN + 2 * AttentionM, thread_index,
@@ -649,18 +729,60 @@ inline void draft_attention_split_body(
                                                 values2, values3, values4,     \
                                                 values5, values6, values7);    \
     threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];     \
-    draft_attention_split_body<Q_HEADS, KV_HEADS, CAUSAL>(                     \
-        queries, keys, values, query_keys, query_values, params, group,        \
-        thread_index, lane, simd_group, workspace);                            \
+    draft_attention_split_body<Q_HEADS, KV_HEADS, CAUSAL, false>(              \
+        queries, keys, values, query_keys, query_values, nullptr, params,      \
+        group, thread_index, lane, simd_group, workspace);                     \
+  }
+
+#define SPLASH_DRAFT_ATTENTION_SINGLE(NAME, Q_HEADS, KV_HEADS, CAUSAL)         \
+  kernel void NAME(                                                            \
+      device bfloat *queries [[buffer(0)]],                                    \
+      device bfloat *keys0 [[buffer(1)]], device bfloat *keys1 [[buffer(2)]],  \
+      device bfloat *keys2 [[buffer(3)]], device bfloat *keys3 [[buffer(4)]],  \
+      device bfloat *keys4 [[buffer(5)]], device bfloat *keys5 [[buffer(6)]],  \
+      device bfloat *keys6 [[buffer(7)]], device bfloat *keys7 [[buffer(8)]],  \
+      device bfloat *values0 [[buffer(9)]],                                    \
+      device bfloat *values1 [[buffer(10)]],                                   \
+      device bfloat *values2 [[buffer(11)]],                                   \
+      device bfloat *values3 [[buffer(12)]],                                   \
+      device bfloat *values4 [[buffer(13)]],                                   \
+      device bfloat *values5 [[buffer(14)]],                                   \
+      device bfloat *values6 [[buffer(15)]],                                   \
+      device bfloat *values7 [[buffer(16)]],                                   \
+      device bfloat *query_keys [[buffer(17)]],                                \
+      device bfloat *query_values [[buffer(18)]],                              \
+      device bfloat *output [[buffer(19)]],                                    \
+      constant DraftAttentionBatchParams &params [[buffer(20)]],               \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, AttentionN = 128; \
+    uint batch = group.y;                                                      \
+    device bfloat *keys = SPLASH_LANE_BINDING(batch, keys0, keys1, keys2,      \
+                                              keys3, keys4, keys5, keys6,      \
+                                              keys7);                          \
+    device bfloat *values = SPLASH_LANE_BINDING(batch, values0, values1,       \
+                                                values2, values3, values4,     \
+                                                values5, values6, values7);    \
+    threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];     \
+    draft_attention_split_body<Q_HEADS, KV_HEADS, CAUSAL, true>(               \
+        queries, keys, values, query_keys, query_values, output, params,       \
+        group, thread_index, lane, simd_group, workspace);                     \
   }
 
 #define SPLASH_DRAFT_ATTENTION_SPLIT_PAIR(q, kv, suffix, kv_suffix)           \
   SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix, q, kv,     \
                                false)                                          \
   SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix##_causal, q, \
-                               kv, true)
+                               kv, true)                                       \
+  SPLASH_DRAFT_ATTENTION_SINGLE(draft_attention_bf16_single##suffix, q, kv,    \
+                                false)                                         \
+  SPLASH_DRAFT_ATTENTION_SINGLE(draft_attention_bf16_single##suffix##_causal,  \
+                                q, kv, true)
 SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_SPLIT_PAIR)
 #undef SPLASH_DRAFT_ATTENTION_SPLIT_PAIR
+#undef SPLASH_DRAFT_ATTENTION_SINGLE
 
 template <uint QHeads>
 inline void draft_attention_reduce_body(

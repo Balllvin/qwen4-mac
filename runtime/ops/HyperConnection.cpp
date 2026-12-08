@@ -75,8 +75,17 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                                            std::move(normalized),
                                            injects || combines ? weights : norm.buffer,
                                            combines ? branch : norm.buffer};
-  // An injecting mix of decode's few rows runs a threadgroup of a quarter per
+  // Without injection, each stream is independent so {rows, streams, 1} keeps
+  // all cores busy at low row counts and avoids cross-stream synchronization;
+  // an injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
+  if (!injects && rows <= 64u) {
+    const std::string kernel =
+        std::string(combines ? "hyper_connection_combine_norm_noinj_streams_" : "hyper_connection_norm_noinj_streams_") +
+        std::to_string(shape.hidden);
+    graph.add(kernel, std::move(bindings), hyperParams(shape, rows, false), {rows, shape.streams, 1}, {kThreads, 1, 1});
+    return;
+  }
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
   graph.add(hyperNormKernel(quarters, shape.hidden, combines), std::move(bindings),
             hyperParams(shape, rows, injects), {rows, 1, 1},

@@ -107,7 +107,7 @@ public:
                                         kv::Layout layout, AttentionWorkspace capacity,
                                         AttentionVariant variant = {}) const;
   [[nodiscard]] DraftAttentionPlan draftAttention(
-      DraftAttentionShape shape, uint32_t lanes) const;
+      DraftAttentionShape shape, uint32_t lanes, std::span<const uint32_t> cacheLengths = {}) const;
   // The shards of each proposal row's top-16 in a draft step of `lanes`
   // lanes (DraftSelector::shards).
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes) const;

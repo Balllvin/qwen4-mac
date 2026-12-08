@@ -16,6 +16,7 @@
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/DraftAttention.hpp"
+#include "ops/Normalization.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -234,19 +235,34 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
       static_cast<const uint16_t *>(queries.contents()) +
           uint64_t{lanes} * kRows * shape.attentionSize);
 
+  const auto plan = DraftAttention::plan(shape, lanes, splits);
+  const bool singleDirect = (splits == 1 && (cacheLengths[0] & 1u) != 0);
+  MetalBuffer directOutput;
+  if (singleDirect)
+    directOutput = backend.allocateBuffer(uint64_t{lanes} * kRows * shape.attentionSize * sizeof(uint16_t),
+                                          BufferStorage::Shared, "draft output");
+
   CommandGraph graph;
   DraftAttention::addDecode(graph,
-      {queries, keys, values, queryKeys, queryValues},
-      std::span(cacheLengths).first(lanes), DraftAttention::plan(shape, lanes, splits));
+      {queries, keys, values, queryKeys, queryValues, directOutput},
+      std::span(cacheLengths).first(lanes), plan);
   const auto dispatches = graph.dispatches();
-  require(dispatches.size() == 2 &&
-              dispatches[0].threadgroups.x == groupsOf(shape) &&
-              dispatches[0].threadgroups.y == lanes &&
-              dispatches[0].threadgroups.z == splits &&
-              dispatches[1].threadgroups.x == groupsOf(shape) &&
-              dispatches[1].threadgroups.y == lanes &&
-              dispatches[1].threadgroups.z == 1,
-          "draft attention core dispatch changed");
+  if (singleDirect) {
+    require(dispatches.size() == 1 &&
+                dispatches[0].threadgroups.x == groupsOf(shape) &&
+                dispatches[0].threadgroups.y == lanes &&
+                dispatches[0].threadgroups.z == 1,
+            "draft attention single-split direct dispatch changed");
+  } else {
+    require(dispatches.size() == 2 &&
+                dispatches[0].threadgroups.x == groupsOf(shape) &&
+                dispatches[0].threadgroups.y == lanes &&
+                dispatches[0].threadgroups.z == splits &&
+                dispatches[1].threadgroups.x == groupsOf(shape) &&
+                dispatches[1].threadgroups.y == lanes &&
+                dispatches[1].threadgroups.z == 1,
+            "draft attention core dispatch changed");
+  }
   static_cast<void>(backend.submitCommandAsync(dispatches).wait());
   // A cache length for each of the plan's lanes, no fewer.
   CommandGraph mismatched;
@@ -260,7 +276,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
       "invalid draft attention geometry", "fewer cache lengths than lanes were accepted");
   require(mismatched.empty(), "mismatched cache lengths encoded a graph");
 
-  const auto *output = static_cast<const uint16_t *>(queries.contents());
+  const auto *output = static_cast<const uint16_t *>((singleDirect ? directOutput : queries).contents());
   std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     // Every query group: the final KV head's ring is the one the NaN tile
@@ -436,6 +452,33 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
                 "draft convolution differed from exact CPU arithmetic");
       }
     }
+  }
+
+  if (shape.hiddenSize <= SPLASH_DRAFT_MAX_FUSED_RMS_WIDTH) {
+    const auto normWeight = randomBfloat(backend, shape.hiddenSize, random, "draft norm weight");
+    const auto sepOutput = allocate(workspace.convolutionBytes);
+    const auto sepNormalized = allocate(workspace.convolutionBytes);
+    const auto fusedOutput = allocate(workspace.convolutionBytes);
+    const auto fusedNormalized = allocate(workspace.convolutionBytes);
+    CommandGraph separate, fused;
+    DraftAttention::addConvolution(separate, {input, dynamic, weights, residual, sepOutput}, plan,
+                                   DraftConvolutionStage::Residual);
+    Normalization::addRms(separate, sepOutput, NormWeights{normWeight}, sepNormalized, shape.hiddenSize,
+                          static_cast<uint32_t>(rows));
+    DraftAttention::addConvolutionResidualRms(fused, {input, dynamic, weights, residual, fusedOutput}, normWeight,
+                                              fusedNormalized, plan);
+    require(fused.dispatches().size() == 1, "fused draft conv residual RMS took multiple dispatches");
+    static_cast<void>(backend.submitCommandAsync(separate.dispatches()).wait());
+    static_cast<void>(backend.submitCommandAsync(fused.dispatches()).wait());
+    const uint64_t elements = workspace.convolutionBytes / sizeof(uint16_t);
+    const auto *sepRes = static_cast<const uint16_t *>(sepOutput.contents());
+    const auto *fusRes = static_cast<const uint16_t *>(fusedOutput.contents());
+    const auto *sepNorm = static_cast<const uint16_t *>(sepNormalized.contents());
+    const auto *fusNorm = static_cast<const uint16_t *>(fusedNormalized.contents());
+    require(std::equal(sepRes, sepRes + elements, fusRes),
+            "fused draft conv residual differed bit-for-bit from draft_conv");
+    require(std::equal(sepNorm, sepNorm + elements, fusNorm),
+            "fused draft conv RMS norm differed bit-for-bit from addRms");
   }
 
   CommandGraph graph;
@@ -846,7 +889,8 @@ void contextWindow(MetalBackend &backend, uint32_t width) {
     constexpr uint32_t kRunBegin = 5, kRunRows = 16;
     MetalBuffer run = backend.allocateBuffer(uint64_t{kRunRows} * width * 2, BufferStorage::Shared,
                                              "draft context loaded run");
-    CommandGraph graph;
+
+  CommandGraph graph;
     DraftAttention::addWindowStore(graph, input, window, rows, start, width);
     DraftAttention::addWindowLoad(graph, window, loaded, rows, start, width);
     DraftAttention::addWindowLoad(graph, window, run, kRunRows, start + kRunBegin, width);
@@ -940,7 +984,8 @@ void contextWindowCommit(MetalBackend &backend, uint32_t width) {
       std::memset(committed.contents(), 0xA5, windowBytes);
       std::memset(stored.contents(), 0xA5, windowBytes);
       const uint32_t kept = std::min(k, count);
-      CommandGraph graph;
+
+  CommandGraph graph;
       DraftAttention::addWindowCommit(graph, rows, committed, retained, laneRows, stepRows, k, start, width);
       if (kept)
         DraftAttention::addWindowStore(graph, gathered, stored, kept, start, width);

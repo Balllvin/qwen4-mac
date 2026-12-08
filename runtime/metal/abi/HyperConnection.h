@@ -35,7 +35,7 @@ inline constexpr bool hyper_connection_norm_compiled(uint32_t hidden) {
 }
 #endif
 #define HYPER_CONNECTION_NORM_QUARTER_THREADS (HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_ROW_THREADS)
-#define HYPER_CONNECTION_NORM_QUARTER_ROWS 64u
+#define HYPER_CONNECTION_NORM_QUARTER_ROWS 20u
 
 // A mix over `streams` streams of `hidden` values per row: its norm and
 // injection (norm), its low-rank gate (low, `rank` values) and its average

@@ -1,5 +1,6 @@
 #include "ops/ExecutionPlans.hpp"
 
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/Gguf.h"
 #include "ops/BlockResidualMix.hpp"
 #include "ops/DraftSelector.hpp"
@@ -202,14 +203,29 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
                               capacity, variant);
 }
 
-// The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
-// count, until the modeled attention law takes the draft's ring as one of its
-// page sources (draft-attention-sweep measures the counts it weighs).
-constexpr uint32_t kDraftAttentionSplits = 4;
+// Dynamic split count for the draft's sliding-window attention based on the
+// longest active cache length and batch width, capped by the ABI workspace bound.
+constexpr uint32_t kDraftAttentionMaximumSplits = 4;
 
-DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
-                                                 uint32_t lanes) const {
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits);
+DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape, uint32_t lanes,
+                                                  std::span<const uint32_t> cacheLengths) const {
+  if (cacheLengths.empty())
+    return DraftAttention::plan(shape, lanes, kDraftAttentionMaximumSplits);
+  uint32_t maxCache = 0;
+  for (const uint32_t len : cacheLengths) maxCache = std::max(maxCache, len);
+  const uint32_t clamped = std::min(maxCache, SPLASH_DRAFT_SLIDING_WINDOW - 1u);
+  const uint32_t liveTiles = std::max(1u, (clamped + SPLASH_DRAFT_ATTENTION_TILE - 1u) / SPLASH_DRAFT_ATTENTION_TILE);
+  const uint32_t groups = draft_query_groups(shape.queryHeads);
+  const uint32_t baseTGs = lanes * groups;
+  const uint32_t cores = calibration().cores;
+  uint32_t splits = 1;
+  if (liveTiles > 1 && !(baseTGs >= cores && liveTiles <= 4)) {
+    const uint32_t raw = liveTiles > 4
+                             ? (baseTGs >= cores ? 3u : (2 * cores) / baseTGs)
+                             : (2 * cores + baseTGs / 2) / baseTGs;
+    splits = std::clamp(raw, 1u, std::min(liveTiles, kDraftAttentionMaximumSplits));
+  }
+  return DraftAttention::plan(shape, lanes, splits);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {

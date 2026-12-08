@@ -334,6 +334,7 @@ public:
   // Sets each of `lanes` lanes' mask rows of the draft input `rows` (all but
   // its anchor's, row 0 of its draftQueryRows) to the mask embedding the
   // checkpoint ships; without one they keep the target table's row.
+  [[nodiscard]] bool hasMaskEmbedding() const noexcept { return static_cast<bool>(weights_.maskEmbedding); }
   void addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const;
 
   // A decode step's context rows (`step`, among the target's captured rows):
@@ -360,7 +361,7 @@ private:
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
   ops::DraftSelector selector_;
-  const ops::Projection &head_;
+  ops::Projection head_;
   ops::DraftVocabulary subset_;
   ops::LogitFinishValues finish_;
   // The head's rows of the subset's tokens.

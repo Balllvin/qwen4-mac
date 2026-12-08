@@ -41,13 +41,18 @@ std::vector<ops::Projection> contextKvRows(const metal::MetalBackend &backend,
   return result;
 }
 
+ops::Projection bf16Head(ops::Projection head) {
+  head.destination = ops::FloatOutput::BFloat16;
+  return head;
+}
+
 // The head's rows of the subset's tokens (ops::DraftVocabulary::rows); the
 // head itself for the whole vocabulary.
 ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projection &head,
                            ops::DraftVocabulary subset) {
-  if (subset == ops::DraftVocabulary{}) return head;
+  if (subset == ops::DraftVocabulary{}) return bf16Head(head);
   const std::array<ops::Projection::RowRange, 2> rows = subset.rows(head.outputSize);
-  return head.rows(backend, {rows[0], rows[1]});
+  return bf16Head(head.rows(backend, {rows[0], rows[1]}));
 }
 
 } // namespace
@@ -147,7 +152,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(finish.tokens, stopTokens), head_(head), subset_(subset), finish_(finish),
+      selector_(finish.tokens, stopTokens), head_(bf16Head(head)), subset_(subset), finish_(finish),
       subsetHead_(subsetRows(backend, head, subset)),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
@@ -190,9 +195,11 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
+  const ops::Projection &vocabularyProjection = head(step.vocabulary);
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
-                head(step.vocabulary).outputSize, step.lanes,
-                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
+                vocabularyProjection.outputSize, step.lanes,
+                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap,
+                vocabularyProjection.destination);
 }
 
 void DFlashDraft::addContextPrefill(
@@ -281,18 +288,30 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const DFlashDraftLayout &layout = weights_.layout;
   const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   const auto attentionPlan =
-      operators_.draftAttention(layout.attentionShape(), lanes);
+      operators_.draftAttention(layout.attentionShape(), lanes, cacheLengths);
+  const bool singleSplit = attentionPlan.splits() == 1;
+  const uint64_t queryBytes =
+      uint64_t{lanes} * ExecutionLimits::draftQueryRows * layout.attentionSize * sizeof(uint16_t);
+  const metal::MetalBuffer attentionQueries =
+      singleSplit ? backend_.view(buffers.attention, queryBytes, queryBytes) : buffers.attention;
   const ops::Linear &linear = operators_.draftLinear();
+  const ops::Linear &target = operators_.decodeLinear();
+  const ops::Projection &vocabularyProjection = head(step.vocabulary);
+  const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::LinearScratch &scratch = buffers.linearScratch;
+  const bool canFuseRms = layout.hiddenSize <= SPLASH_DRAFT_MAX_FUSED_RMS_WIDTH;
+
+  ops::LinearPlan attentionDynamicPlan = linear.plan(weights_.layers[0].attentionDynamic, rows);
+  ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
+      graph, buffers.hidden[0], weights_.layers[0].inputNorm, buffers.normalized,
+      layout.hiddenSize, rows, scratch, attentionDynamicPlan.input());
+  ops::PreparedInput finalHidden;
+  bool finalHiddenNormalized = false;
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
     const DFlashDraftLayerWeights &weights = weights_.layers[layer];
-    const ops::LinearPlan attentionDynamicPlan = linear.plan(weights.attentionDynamic, rows);
-    const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
-        graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
-        layout.hiddenSize, rows, scratch, attentionDynamicPlan.input());
     linear.add(graph,
                {.input = buffers.normalized, .output = buffers.dynamic, .scratch = scratch,
                 .prepared = attentionNormalized},
@@ -306,27 +325,36 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
                weights.qkvProjection, linear.plan(weights.qkvProjection, rows));
     ops::DraftAttention::addPrepare(
         graph,
-        {buffers.proposalQkv, buffers.attention, weights.queryNorm,
+        {buffers.proposalQkv, attentionQueries, weights.queryNorm,
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
         attentionPlan);
     ops::DraftAttention::addDecode(
         graph,
-        {buffers.attention, buffers.persistentKeys[layer],
+        {attentionQueries, buffers.persistentKeys[layer],
          buffers.persistentValues[layer], buffers.queryKeys,
-         buffers.queryValues},
+         buffers.queryValues, singleSplit ? buffers.attention : metal::MetalBuffer{}},
         cacheLengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
-    ops::DraftAttention::addConvolution(
-        graph,
-        {buffers.projected, buffers.dynamic, weights.attentionConvolution,
-         buffers.hidden[current], buffers.residual},
-        attentionPlan, ops::DraftConvolutionStage::Residual);
     const ops::LinearPlan mlpDynamicPlan = linear.plan(weights.mlpDynamic, rows);
-    const ops::PreparedInput mlpNormalized = ops::Normalization::addRms(
-        graph, buffers.residual, weights.postAttentionNorm, buffers.normalized,
-        layout.hiddenSize, rows, scratch, mlpDynamicPlan.input());
+    ops::PreparedInput mlpNormalized;
+    if (canFuseRms && !weights.postAttentionNorm.float32 && mlpDynamicPlan.input() == ops::LinearInput::Plain) {
+      ops::DraftAttention::addConvolutionResidualRms(
+          graph,
+          {buffers.projected, buffers.dynamic, weights.attentionConvolution,
+           buffers.hidden[current], buffers.residual},
+          weights.postAttentionNorm.buffer, buffers.normalized, attentionPlan);
+    } else {
+      ops::DraftAttention::addConvolution(
+          graph,
+          {buffers.projected, buffers.dynamic, weights.attentionConvolution,
+           buffers.hidden[current], buffers.residual},
+          attentionPlan, ops::DraftConvolutionStage::Residual);
+      mlpNormalized = ops::Normalization::addRms(
+          graph, buffers.residual, weights.postAttentionNorm, buffers.normalized,
+          layout.hiddenSize, rows, scratch, mlpDynamicPlan.input());
+    }
     linear.add(graph,
                {.input = buffers.normalized, .output = buffers.dynamic, .scratch = scratch,
                 .prepared = mlpNormalized},
@@ -344,11 +372,40 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
                &weights.gateProjection);
     linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
                weights.downProjection, linear.plan(weights.downProjection, rows));
-    ops::DraftAttention::addConvolution(
-        graph,
-        {buffers.projected, buffers.dynamic, weights.mlpConvolution,
-         buffers.residual, buffers.hidden[next]},
-        attentionPlan, ops::DraftConvolutionStage::Residual);
+    if (layer + 1 < layout.layers) {
+      const DFlashDraftLayerWeights &nextWeights = weights_.layers[layer + 1];
+      attentionDynamicPlan = linear.plan(nextWeights.attentionDynamic, rows);
+      if (canFuseRms && !nextWeights.inputNorm.float32 && attentionDynamicPlan.input() == ops::LinearInput::Plain) {
+        ops::DraftAttention::addConvolutionResidualRms(
+            graph,
+            {buffers.projected, buffers.dynamic, weights.mlpConvolution,
+             buffers.residual, buffers.hidden[next]},
+            nextWeights.inputNorm.buffer, buffers.normalized, attentionPlan);
+        attentionNormalized = {};
+      } else {
+        ops::DraftAttention::addConvolution(
+            graph,
+            {buffers.projected, buffers.dynamic, weights.mlpConvolution,
+             buffers.residual, buffers.hidden[next]},
+            attentionPlan, ops::DraftConvolutionStage::Residual);
+        attentionNormalized = ops::Normalization::addRms(
+            graph, buffers.hidden[next], nextWeights.inputNorm, buffers.normalized,
+            layout.hiddenSize, rows, scratch, attentionDynamicPlan.input());
+      }
+    } else if (canFuseRms && !weights_.finalNorm.float32 && headPlan.input() == ops::LinearInput::Plain) {
+      ops::DraftAttention::addConvolutionResidualRms(
+          graph,
+          {buffers.projected, buffers.dynamic, weights.mlpConvolution,
+           buffers.residual, buffers.hidden[next]},
+          weights_.finalNorm.buffer, buffers.finalHidden, attentionPlan);
+      finalHiddenNormalized = true;
+    } else {
+      ops::DraftAttention::addConvolution(
+          graph,
+          {buffers.projected, buffers.dynamic, weights.mlpConvolution,
+           buffers.residual, buffers.hidden[next]},
+          attentionPlan, ops::DraftConvolutionStage::Residual);
+    }
   }
 
   // The final norm feeds the shared vocabulary head and then the selector;
@@ -357,12 +414,11 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // decode step, as its storage and scratch are sized (draftStepLanes,
   // DecodeArena::linearScratchSize): only the draft's own projections keep
   // bf16 activations.
-  const ops::Linear &target = operators_.decodeLinear();
-  const ops::Projection &vocabularyProjection = head(step.vocabulary);
-  const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
-  const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
-      buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
+  if (!finalHiddenNormalized) {
+    finalHidden = ops::Normalization::addRms(
+        graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
+        buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
+  }
   const ops::PreparedInput afterHead = target.add(
       graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
       vocabularyProjection, headPlan);
