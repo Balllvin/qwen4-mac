@@ -144,6 +144,7 @@ AttentionShape shapeOf(const std::string &shape, kv::Format format) {
   if (shape == "flint-window") return AttentionShape{32, 4, 128, format, false, {.rotated = true, .windowTokens = 512}};
   if (shape == "flint-full") return AttentionShape{32, 4, 128, format, false, {.rotated = false, .windowTokens = 0}};
   if (shape == "fn") return AttentionShape{24, 2, 256, format, true};
+  if (shape == "qwen4") return AttentionShape{16, 2, 256, format, true};
   if (shape == "122b") return AttentionShape{32, 2, 256, format};
   return shape == "27b" ? AttentionShape{24, 4, 256, format}
                         : AttentionShape{16, 2, 256, format};
@@ -163,7 +164,8 @@ std::string modelName(const std::string &shape) {
          : shape == "35b"  ? "qwen3.6-35b-a3b"
          : shape == "122b" ? "qwen3.5-122b-a10b"
          : isFlint(shape) || isInkling(shape) ? shape
-                           : "qwen3.8-flash-next";
+         : shape == "qwen4"                 ? "qwen4-35b-a3b"
+                                            : "qwen3.8-flash-next";
 }
 
 // A 32-bit mix of a block (and a row), uniform enough to scatter selections.
@@ -747,9 +749,9 @@ int main(int argc, const char *argv[]) {
   try {
     if (argc < 2) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
-                   "[--shapes 27b,35b,122b,fn,flint-window,flint-full,inkling-window,inkling-full] "
+                   "[--shapes 27b,35b,122b,fn,qwen4,flint-window,flint-full,inkling-window,inkling-full] "
                    "[--lanes LIST] [--verify-rows LIST] [--repeat N] [--phases both|verify|prefill] "
-                   "[--compare-metallib PATH] [--kv-format int8|bf16] "
+                   "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "
                    "[--located]\n";
       return 64;
@@ -787,9 +789,11 @@ int main(int argc, const char *argv[]) {
       else if (option == "--extent-pages")
         extentPages = parseCount(value, 1, SPLASH_KV_PAGE_INDEX_MASK, option);
       else if (option == "--kv-format") {
-        if (value != "int8" && value != "bf16")
-          throw std::invalid_argument("--kv-format takes int8 or bf16");
-        format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+        if (value != "int8" && value != "bf16" && value != "nvfp4")
+          throw std::invalid_argument("--kv-format takes int8, bf16 or nvfp4");
+        format = value == "int8"   ? kv::Format::Int8
+               : value == "nvfp4" ? kv::Format::Nvfp4
+                                  : kv::Format::BFloat16;
       }
       else if (option == "--compare-metallib") comparisonLibrary = value;
       else if (option == "--qsa") {
@@ -809,18 +813,19 @@ int main(int argc, const char *argv[]) {
           const size_t comma = value.find(',', start);
           const std::string shape =
               value.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-          if (shape != "27b" && shape != "35b" && shape != "122b" && shape != "fn" && !isFlint(shape) &&
+          if (shape != "27b" && shape != "35b" && shape != "122b" && shape != "fn" && shape != "qwen4" && !isFlint(shape) &&
               !isInkling(shape))
             throw std::invalid_argument(
-                "--shapes takes 27b, 35b, 122b, fn, flint-window, flint-full, inkling-window or inkling-full");
+                "--shapes takes 27b, 35b, 122b, fn, qwen4, flint-window, flint-full, inkling-window or inkling-full");
           shapes.push_back(shape);
           if (comma == std::string::npos) break;
           start = comma + 1;
         }
       } else throw std::invalid_argument("unknown option " + option);
     }
-    if (!qsa.empty() && std::ranges::find(shapes, std::string("fn")) == shapes.end())
-      throw std::invalid_argument("--qsa needs --shapes with fn");
+    if (!qsa.empty() && std::ranges::find(shapes, std::string("fn")) == shapes.end() &&
+        std::ranges::find(shapes, std::string("qwen4")) == shapes.end())
+      throw std::invalid_argument("--qsa needs --shapes with fn or qwen4");
     if (located && qsa.empty())
       throw std::invalid_argument("--located needs --qsa");
     for (const std::string &shape : shapes) {
@@ -852,8 +857,8 @@ int main(int argc, const char *argv[]) {
                       : kv::Layout{modelLayers(shape), geometry.kvHeads,
                                    geometry.headDimension, format}
                             .maximumExtentPages();
-      // Only the GQA-12 kernels attend sparsely.
-      const std::string shapeQsa = shape == "fn" ? qsa : std::string();
+      // Only the GQA-8/12 QSA kernels attend sparsely.
+      const std::string shapeQsa = (shape == "fn" || shape == "qwen4") ? qsa : std::string();
       std::cerr << "\n" << name << "  (" << geometry.queryHeads << " query heads, "
                 << geometry.kvHeads << " KV heads, d=" << geometry.headDimension
                 << ", extents of " << shapeExtentPages << " pages"

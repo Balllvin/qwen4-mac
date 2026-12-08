@@ -86,11 +86,12 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
 template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratch {
   static constexpr constant uint Blocks = SplashSparseStep<CacheElement>::Blocks;
   static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
+  static constexpr constant uint ScaleCount = SplashSparseStep<CacheElement>::Quantized ? Tokens : 1;
   uint entries[Blocks];
   SplashKvPage pages[Blocks];
   alignas(16) typename SplashSparseStep<CacheElement>::Stage stage[Tokens * HeadDim];
-  alignas(16) float key_scales[Tokens];
-  alignas(16) float value_scales[Tokens];
+  alignas(16) float key_scales[ScaleCount];
+  alignas(16) float value_scales[ScaleCount];
   alignas(16) float scores[M * Tokens];
   alignas(16) bfloat probabilities[M * Tokens];
   float row_max[M];

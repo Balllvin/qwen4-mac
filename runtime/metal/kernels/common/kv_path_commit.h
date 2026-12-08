@@ -32,17 +32,21 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     const SplashKvPageTensors<CacheElement> source = addressing.page(page_table[from / SplashKvPageTokens]);
     const SplashKvPageTensors<CacheElement> target = addressing.page(page_table[to / SplashKvPageTokens]);
     if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
-      if (dimension < HeadDim / 2) {
-        const ulong dst_idx = ulong(target_place) * (HeadDim / 2) + dimension;
-        const ulong src_idx = ulong(source_place) * (HeadDim / 2) + dimension;
-        target.keys[dst_idx] = source.keys[src_idx];
-        target.values[dst_idx] = source.values[src_idx];
-      }
       if (dimension < HeadDim / 16) {
-        const ulong dst_s = ulong(target_place) * (HeadDim / 16) + dimension;
-        const ulong src_s = ulong(source_place) * (HeadDim / 16) + dimension;
-        target.key_scales[dst_s] = source.key_scales[src_s];
-        target.value_scales[dst_s] = source.value_scales[src_s];
+        const ulong dst_idx = ulong(target_place) * (HeadDim / 16) + dimension;
+        const ulong src_idx = ulong(source_place) * (HeadDim / 16) + dimension;
+        reinterpret_cast<device uint2 *>(target.keys)[dst_idx] =
+            reinterpret_cast<device const uint2 *>(source.keys)[src_idx];
+        reinterpret_cast<device uint2 *>(target.values)[dst_idx] =
+            reinterpret_cast<device const uint2 *>(source.values)[src_idx];
+      }
+      if (dimension < HeadDim / 64) {
+        const ulong dst_s = ulong(target_place) * (HeadDim / 64) + dimension;
+        const ulong src_s = ulong(source_place) * (HeadDim / 64) + dimension;
+        reinterpret_cast<device uint *>(target.key_scales)[dst_s] =
+            reinterpret_cast<device const uint *>(source.key_scales)[src_s];
+        reinterpret_cast<device uint *>(target.value_scales)[dst_s] =
+            reinterpret_cast<device const uint *>(source.value_scales)[src_s];
       }
     } else {
       target.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, target_place, dimension)] =

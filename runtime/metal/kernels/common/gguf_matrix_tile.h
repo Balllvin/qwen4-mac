@@ -76,9 +76,12 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  typename F::Meta cached_m[4];
   for (uint g = g_begin; g < g_end; g += stride) {
     device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0, *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1,
                  *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+    const bool reload_meta =
+        F::MetaGroups == 1 || g == g_begin || (g / F::MetaGroups) != ((g - stride) / F::MetaGroups);
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
       // The mix takes column y of each stream's eight-column slice. A slice
@@ -91,7 +94,8 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
         metaRow = tiles * units + relative % QUANT_TILE_ROWS - plane_row;
       }
       const typename F::Chunk q = F::loadChunk(g0 + dataRow * F::P0, g1 + dataRow * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(gm + metaRow * F::MetaBytes);
+      if (F::ScaleInChunk || reload_meta) cached_m[j] = F::loadMeta(gm + metaRow * F::MetaBytes);
+      const typename F::Meta m = cached_m[j];
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
       half4 lo, hi;

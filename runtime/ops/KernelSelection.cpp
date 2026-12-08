@@ -270,7 +270,10 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
   // register tiles, which host those tiles, in either activations: the matrix
   // tile runs bf16 activations alone, unmeasured against them.
-  if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
+  const bool wideMatrixFallback =
+      w.rows > 48 && w.epilogue != LinearEpilogue::HyperLow && unit.weightBits16 >= 100 &&
+      uint64_t{n / GGUF_TILE_COLUMNS} >= 8 * uint64_t{cores};
+  if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes && !wideMatrixFallback)
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);

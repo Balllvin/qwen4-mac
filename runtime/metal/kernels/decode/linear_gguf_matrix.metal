@@ -65,8 +65,10 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
           // The fragment's live rows, which alone meet: a plan's rows past them are padding.
           const uint first = uint(fi) * kMatrixFragmentRows,
                      rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
-          // Reuse the table on the first fragment and the previous fragment's parts thereafter.
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+          // Reuse the table on the first fragment and the previous fragment's parts thereafter;
+          // non-codebook formats fill no table so fragment 0 needs no barrier.
+          if (fi > 0 || F::Kind == QuantCodebook)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
           elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
             if (row < rows) shared.parts[sg][row][column] = v;
           });
@@ -120,8 +122,10 @@ inline void hyper_mix(device const bfloat *input, Planes planes, device const bf
         input, p.input_size, planes.w0, planes.w1, planes.meta, h0, sg, p.input_size / 32, GGUF_COLUMN_SPLITS,
         shared.table, ushort(lane), [&](ushort fi, auto elements) __attribute__((always_inline)) {
           const uint row0 = fi * kMatrixFragmentRows, live = min(p.rows - row0, uint(kMatrixFragmentRows));
-          // All readers of the table or the previous fragment finish before the next reuses it.
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+          // All readers of the table or the previous fragment finish before the next reuses it;
+          // non-codebook formats fill no table so fragment 0 needs no barrier.
+          if (fi > 0 || F::Kind == QuantCodebook)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
           elements([&](uint row, uint col, float v) { if (row < live) shared.parts[sg][row][col] = v; });
           threadgroup_barrier(mem_flags::mem_threadgroup);
           for (uint i = tid; i < live * GGUF_COLUMN_COLUMNS; i += GGUF_COLUMN_THREADS) {

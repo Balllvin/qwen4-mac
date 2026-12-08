@@ -263,6 +263,28 @@ public:
               keys[d] = key(d);
               *valueOf<int8_t>(lane, head, token, d) = value(d);
             }
+          } else if (plan_.shape.format == kv::Format::Nvfp4) {
+            const uint32_t pageTok = token % kv::kPageTokens;
+            auto *kData = slab<uint8_t>(lane, SPLASH_KV_KEYS, token) +
+                          splash_kv_key_element(head, pageTok, 0, dimensions / 2);
+            auto *vData = slab<uint8_t>(lane, SPLASH_KV_VALUES, token) +
+                          splash_kv_key_element(head, pageTok, 0, dimensions / 2);
+            auto *kScale = slab<uint8_t>(lane, SPLASH_KV_KEY_SCALES, token) +
+                           (uint64_t{head} * kv::kPageTokens + pageTok) * (dimensions / 16);
+            auto *vScale = slab<uint8_t>(lane, SPLASH_KV_VALUE_SCALES, token) +
+                           (uint64_t{head} * kv::kPageTokens + pageTok) * (dimensions / 16);
+            for (uint32_t grp = 0; grp < dimensions / 16; ++grp) {
+              kScale[grp] = 0x38u; // 1.0 in E4M3FN
+              vScale[grp] = 0x38u;
+            }
+            for (uint32_t b = 0; b < dimensions / 2; ++b) {
+              const uint32_t k0 = uint32_t(key(2 * b)) & 0xFu;
+              const uint32_t k1 = uint32_t(key(2 * b + 1)) & 0xFu;
+              const uint32_t v0 = uint32_t(value(2 * b)) & 0xFu;
+              const uint32_t v1 = uint32_t(value(2 * b + 1)) & 0xFu;
+              kData[b] = uint8_t(k0 | (k1 << 4));
+              vData[b] = uint8_t(v0 | (v1 << 4));
+            }
           } else {
             auto *keys = keyRow<uint16_t>(lane, head, token);
             for (uint32_t d = 0; d < dimensions; ++d) {
@@ -399,6 +421,17 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
     std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
   };
   for (uint32_t head = 0; head < layout.kvHeads; ++head) {
+    if (layout.format == kv::Format::Nvfp4) {
+      for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
+        move(tensor, splash_kv_key_element(head, fromPlace * tokens, 0, layout.headDimension / 2),
+             splash_kv_key_element(head, toPlace * tokens, 0, layout.headDimension / 2),
+             uint64_t{tokens} * (layout.headDimension / 2));
+      for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
+        move(tensor, (uint64_t{head} * kv::kPageTokens + fromPlace * tokens) * (layout.headDimension / 16),
+             (uint64_t{head} * kv::kPageTokens + toPlace * tokens) * (layout.headDimension / 16),
+             uint64_t{tokens} * (layout.headDimension / 16));
+      continue;
+    }
     // Token-major values sit where keys do (HostKvExtents::valueElement).
     for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
       move(tensor, splash_kv_key_element(head, fromPlace * tokens, 0, layout.headDimension) * elementBytes,

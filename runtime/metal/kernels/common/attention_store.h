@@ -82,17 +82,22 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
     const float vs = splash_nvfp4_e4m3_to_float(vs_byte);
     const uint k_nib = splash_nvfp4_encode_nibble(float(key), ks);
     const uint v_nib = splash_nvfp4_encode_nibble(float(value), vs);
-    const uint k_hi = simd_shuffle_xor(k_nib, 1);
-    const uint v_hi = simd_shuffle_xor(v_nib, 1);
-    if ((dimension & 1u) == 0u) {
-      const ulong pair_idx = ulong(page_token) * (HeadDim / 2) + (dimension >> 1);
-      slab.keys[pair_idx] = uchar(k_nib | (k_hi << 4));
-      slab.values[pair_idx] = uchar(v_nib | (v_hi << 4));
-    }
+    // Pack 16 nibbles (8 bytes = uint2) across the 16-lane subgroup and store coalesced.
+    uint k_u32 = k_nib | (simd_shuffle_xor(k_nib, 1) << 4);
+    uint v_u32 = v_nib | (simd_shuffle_xor(v_nib, 1) << 4);
+    k_u32 |= (simd_shuffle_xor(k_u32, 2) << 8);
+    v_u32 |= (simd_shuffle_xor(v_u32, 2) << 8);
+    k_u32 |= (simd_shuffle_xor(k_u32, 4) << 16);
+    v_u32 |= (simd_shuffle_xor(v_u32, 4) << 16);
+    const uint k_hi = simd_shuffle_xor(k_u32, 8);
+    const uint v_hi = simd_shuffle_xor(v_u32, 8);
     if ((dimension & 15u) == 0u) {
-      const ulong scale_idx = ulong(page_token) * (HeadDim / 16) + (dimension >> 4);
-      slab.key_scales[scale_idx] = ks_byte;
-      slab.value_scales[scale_idx] = vs_byte;
+      const uint grp = dimension >> 4;
+      const ulong u2_idx = ulong(page_token) * (HeadDim / 16) + grp;
+      reinterpret_cast<device uint2 *>(slab.keys)[u2_idx] = uint2(k_u32, k_hi);
+      reinterpret_cast<device uint2 *>(slab.values)[u2_idx] = uint2(v_u32, v_hi);
+      slab.key_scales[u2_idx] = ks_byte;
+      slab.value_scales[u2_idx] = vs_byte;
     }
   } else {
     const float2 maximum = splash_store_maxima<HeadDim>(float(key), float(value), maxima, simd_lane, simd_group);
