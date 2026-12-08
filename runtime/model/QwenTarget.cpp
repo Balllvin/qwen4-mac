@@ -428,28 +428,32 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
 }
 
 ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
-  return rows <= ops::kMaximumDecodeTileRows ? linear.plan(vocabularyProjection(), rows).input()
-                                             : ops::LinearInput::Plain;
+  const ops::LinearPlan plan = linear.plan(vocabularyProjection(), rows);
+  return plan.configuration().tile != ops::LinearTile::GgufPrefill &&
+                 plan.configuration().tile != ops::LinearTile::GgufPrefillInt8
+             ? plan.input()
+             : ops::LinearInput::Plain;
 }
 
 void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                          ops::PreparedInput prepared) const {
   const ops::Projection &head = vocabularyProjection();
-  if (rows <= ops::kMaximumDecodeTileRows) {
+  const ops::LinearPlan plan = linear.plan(head, rows);
+  if (plan.configuration().tile != ops::LinearTile::GgufPrefill &&
+      plan.configuration().tile != ops::LinearTile::GgufPrefillInt8) {
     linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
-               linear.plan(head, rows));
+               plan);
   } else {
     // Each pass's views hold its plan's storage rows, which a step's row
-    // tensors hold (decodeStorageRows): the first 64 rows and the tile of the
-    // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
+    // tensors hold (decodeStorageRows).
     for (uint32_t first = 0; first < rows; first += ops::kMaximumDecodeTileRows) {
-      const ops::LinearPlan plan = linear.plan(head, std::min(rows - first, ops::kMaximumDecodeTileRows));
+      const ops::LinearPlan pass = linear.plan(head, std::min(rows - first, ops::kMaximumDecodeTileRows));
       linear.add(graph,
-                 {.input = rowsOf<uint16_t>(input, first, plan.storageRows(), geometry_.hiddenSize),
-                  .output = rowsOf<float>(logits, first, plan.storageRows(), geometry_.vocabularySize),
+                 {.input = rowsOf<uint16_t>(input, first, pass.storageRows(), geometry_.hiddenSize),
+                  .output = rowsOf<float>(logits, first, pass.storageRows(), geometry_.vocabularySize),
                   .scratch = scratch},
-                 head, plan);
+                 head, pass);
     }
   }
   if (geometry_.finishesLogits())

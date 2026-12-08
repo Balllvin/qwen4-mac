@@ -790,13 +790,12 @@ protected:
   // `linear`, its command's plans as every other projection's (a decode
   // step's linear(step), a batch of first tokens' operators_.linear()), and
   // the layout its producer writes (`prepared` describes it), then the
-  // head's finish where it has one (QwenTargetDimensions::logitFinish). A step of more
-  // rows than one decode tile holds (more than four lanes) runs it in passes
-  // of at most ops::kMaximumDecodeTileRows rows, each reading the weights
-  // again: on a 12-core M6 the 27B's Q6_K head took 19.1 ms at 128 rows in
-  // two passes against 27.0 on the staged tile's two row groups, which took
-  // 13.9 against 17.5 at 96 rows (level or faster on a 20-core M5 Pro and an
-  // M4).
+  // head's finish where it has one (QwenTargetDimensions::logitFinish). A
+  // decode plan up to ops::kMaximumStagedRows runs in one dispatch on its row
+  // groups instead of splitting into 64-row passes (on Qwen4-35B-A3B
+  // 248320x2048 FP8 and Q6_K at 72-128 rows on a 20-core M5 Pro, 1.05-1.32x
+  // faster at 72-96 rows and level or faster at 128). Any prefill-tile plan
+  // falls back to passes of at most ops::kMaximumDecodeTileRows rows.
   [[nodiscard]] ops::LinearInput headInput(const ops::Linear &linear, uint32_t rows) const;
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
