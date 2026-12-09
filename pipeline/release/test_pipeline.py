@@ -149,13 +149,26 @@ def test_model_cards_math_repos_and_no_em_dash() -> None:
     for repo in model_cards.REPOS:
         card = model_cards.render_model_card(repo)
         assert "\u2014" not in card
-        assert f"{kv_nvfp4_256:.2f} GiB" in card
-        assert f"{kv_nvfp4_512:.2f} GiB" in card
-        assert f"{kv_nvfp4_1m:.2f} GiB" in card
+        assert "KV Size Ratio" not in card
+        assert "BS v2" not in card
+        assert "~97.9%" not in card
+        assert "Pending" not in card
+        assert "omit `--draft-model` to run without" not in card.lower()
+        assert "adapter=~/" not in card and "bs=~/" not in card
+        assert f"{kv_nvfp4_256:.2f}" in card
+        assert f"{kv_nvfp4_512:.2f}" in card
+        assert f"{kv_nvfp4_1m:.2f}" in card
         assert '--exclude "dflash2/*" "adapters/*"' in card
         assert "--lora-adapter" in card
         assert "--draft-model" in card
         assert "docs/AGENT_OPTIMIZATION.md" in card
+
+    assert "--quantization fp8" not in model_cards.render_model_card("balllvin/Qwen4-35B-FP8")
+    assert "--quantization fp8" not in model_cards.render_model_card("balllvin/Qwen4-35B-NVFP4")
+    assert "--quantization fp8" not in model_cards.render_model_card("balllvin/Qwen4-35B-GGUF")
+    assert "PHYS_CTX=" in model_cards.render_model_card("balllvin/Qwen4-35B-FP8")
+    assert "PHYS_CTX=" in model_cards.render_model_card("balllvin/Qwen4-35B-NVFP4")
+    assert "--mmproj" in model_cards.render_model_card("balllvin/Qwen4-35B-GGUF")
 
     assert model_cards.verify_all() == 0
 

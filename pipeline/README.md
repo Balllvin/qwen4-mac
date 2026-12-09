@@ -168,7 +168,7 @@ python3 -m pipeline.cli dflash2 train-colab \
 
 ## Stage 5: Consolidated 3-Repo Hugging Face Release
 
-Verify model card rendering (zero em-dashes, exact KV math, selective `--exclude` flags) and publish any of the 3 consolidated repos (`balllvin/Qwen4-35B-FP8`, `balllvin/Qwen4-35B-NVFP4`, `balllvin/Qwen4-35B-GGUF`) with optional `adapters/peft`, `adapters/mlx`, and `dflash2`:
+Follow [`pipeline/release/MODEL_CARD_TEMPLATE.md`](release/MODEL_CARD_TEMPLATE.md), verify model card rendering (zero em-dashes, exact KV math, selective `--exclude` flags, precision-specific setup), and publish any of the 3 consolidated repos (`balllvin/Qwen4-35B-FP8`, `balllvin/Qwen4-35B-NVFP4`, `balllvin/Qwen4-35B-GGUF`) with optional `adapters/peft`, `adapters/mlx`, and `dflash2`:
 
 ```bash
 python3 -m pipeline.cli cards --verify-all

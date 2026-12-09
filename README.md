@@ -17,29 +17,30 @@
 
 ## Consolidated Qwen4-35B Releases
 
-| Release | Format | Resident RAM (`--ple-memory 1G..2G`) | Target Hardware | Hugging Face |
+| Release | Format | Resident RAM (SSD n-gram offload) | Target Hardware | Hugging Face |
 | --- | --- | --- | --- | --- |
-| **FP8 (Recommended)** | `F8_E4M3` per-channel | `~41.3 GiB` (`~33.5 GiB` w/ `23G` expert cache; `55.0 GB` disk) | `64 GB+` Mac / `80 GB` NVIDIA GPU | [`balllvin/Qwen4-35B-FP8`](https://huggingface.co/balllvin/Qwen4-35B-FP8) |
-| **NVFP4** | Pure `W4A16_NVFP4` (`E2M1`, `g=16`) | `~20.5 GiB` (`44.0 GB` disk; `97.57%` / `98.70%` deep BF16 match) | `32-48 GB+` Mac / Blackwell GPU | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) |
-| **GGUF** | `Q4_K_M` + `BF16` `mmproj` | `~25.9 GiB` fixed (`35.5 GB` GGUF + `0.9 GB` `mmproj`) | `36-48 GB+` Mac / `llama.cpp` | [`balllvin/Qwen4-35B-GGUF`](https://huggingface.co/balllvin/Qwen4-35B-GGUF) |
+| **FP8** | `F8_E4M3` per-channel | 41.3 GiB (`33.5 GiB` w/ `23G` expert cache; `54.0 GB` disk) | 64 GB+ Mac / 80 GB+ NVIDIA GPU | [`balllvin/Qwen4-35B-FP8`](https://huggingface.co/balllvin/Qwen4-35B-FP8) |
+| **NVFP4** | Pure `W4A16_NVFP4` (`E2M1`, `g=16`) | 20.8 GiB (`43.1 GB` weights / `44.0 GB` bundle; `97.57%` / `98.70%` deep BF16 match) | 32 GB+ Mac / 48 GB+ Blackwell GPU | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) |
+| **GGUF** | `Q4_K_M` + `BF16` `mmproj` | 25.9 GiB fixed (`35.5 GB` GGUF + `0.9 GB` `mmproj`) | 36 GB+ Mac / 32 GB+ `llama.cpp` | [`balllvin/Qwen4-35B-GGUF`](https://huggingface.co/balllvin/Qwen4-35B-GGUF) |
 
-Each repository includes **optional** `adapters/` (`adapters/peft` + `adapters/mlx`) and `dflash2/` speculative drafter weights. Download everything or exclude optional directories cleanly:
+Each repository includes optional adapters (`adapters/peft` and `adapters/mlx`) and a DFlash2 speculative drafter (`dflash2`). Download everything or exclude optional directories cleanly:
 
 ```bash
 # Base weights only (exclude optional adapters and dflash2):
-huggingface-cli download balllvin/Qwen4-35B-FP8 --exclude "dflash2/*" "adapters/*" --local-dir ~/models/Qwen4-35B-FP8
+huggingface-cli download balllvin/Qwen4-35B-NVFP4 --exclude "dflash2/*" "adapters/*" --local-dir ~/models/Qwen4-35B-NVFP4
 ```
 
 ## Measured Apple M5 Pro (`64 GB`) Benchmarks
 
-Measured end-to-end on a 20-core `Apple M5 Pro` (`64 GB` unified memory, `NVFP4` KV cache, `DFlash2` speculative decoding):
+Measured end-to-end on a 20-core Apple M5 Pro (64 GB unified memory, `NVFP4` KV cache, `DFlash2` speculative decoding):
 
-| Configuration | `C=1` Decode | `4.4K - 7.8K` Prefill | `C=4` Agg Wall | `C=8` Agg Wall | `C=12` Agg Wall |
+| Configuration | `C=1` Decode | `4.4K` Prefill | `C=4` Agg Wall | `C=8` Agg Wall | `C=12` Agg Wall |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Qwen4-35B-GGUF` (`Q4_K_M` + `dflash2`) | `173.5 tok/s` (`157.4` wall) | - | `293.3 tok/s` | `389.4 tok/s` | - |
-| `Qwen4-35B-FP8` (resident experts, `--ple-memory 2G`) | `143.7 tok/s` (`132.3` wall) | - | - | - | - |
-| `Qwen4-35B-FP8` + `BS v2` LoRA (`--expert-memory 24G --max-concurrent-requests 16`) | `122.6 tok/s` warm | - | `235.7 tok/s` | `298.9 tok/s` | `326.9 tok/s` (`C=16`: `322.7`) |
-| `Qwen4-35B-FP8` + `BS v2` LoRA (`--expert-memory 23G --max-concurrent-requests 12`, `normal` pressure) | `90.9 tok/s` gen | `2,194.6 tok/s` | `152.8 tok/s` | `234.9 tok/s` | `259.8 tok/s` |
+| `Qwen4-35B-NVFP4` + adapter (`--ple-memory 1G --max-concurrent-requests 16`, `normal` pressure) | 123.0 tok/s warm (`169.4` peak) | 1,765.4 tok/s | 242.3 tok/s | 329.2 tok/s | 357.0 tok/s (`C=16`: 436.9) |
+| `Qwen4-35B-GGUF` (`Q4_K_M` + `dflash2`) | 173.5 tok/s (`157.4` wall) | - | 293.3 tok/s | 389.4 tok/s | - |
+| `Qwen4-35B-FP8` (resident experts, `--ple-memory 2G`) | 143.7 tok/s (`132.3` wall) | - | - | - | - |
+| `Qwen4-35B-FP8` + adapter (`--expert-memory 24G --max-concurrent-requests 16`) | 122.6 tok/s warm | - | 235.7 tok/s | 298.9 tok/s | 326.9 tok/s (`C=16`: 322.7) |
+| `Qwen4-35B-FP8` + adapter (`--expert-memory 23G --max-concurrent-requests 12`, `normal` pressure) | 90.9 tok/s gen | 2,194.6 tok/s | 152.8 tok/s | 234.9 tok/s | 259.8 tok/s |
 
 ## Quick Start
 
@@ -51,20 +52,20 @@ cd qwen4-mac
 make all
 ```
 
-Serve `Qwen4-35B-FP8` locally with `NVFP4` KV cache, optional `--lora-adapter`, and optional `--draft-model`:
+Serve `Qwen4-35B-NVFP4` locally with `NVFP4` KV cache, optional `--lora-adapter`, and `DFlash2` speculative decoding:
 
 ```bash
 ./splash serve \
-  --model local/Qwen4-35B-FP8 \
-  --model-dir ~/models/Qwen4-35B-FP8 \
-  --draft-model ~/models/Qwen4-35B-FP8/dflash2 \
-  --lora-adapter ~/models/Qwen4-35B-FP8/adapters/peft \
+  --model local/Qwen4-35B-NVFP4 \
+  --model-dir ~/models/Qwen4-35B-NVFP4 \
+  --draft-model ~/models/Qwen4-35B-NVFP4/dflash2 \
+  --lora-adapter ~/models/Qwen4-35B-NVFP4/adapters/peft \
   --offline --host 127.0.0.1 --port 8097 \
-  --max-context 262144 --ple-memory 2G --kv-format nvfp4 \
+  --max-context 262144 --ple-memory 1G --kv-format nvfp4 \
   --state-format fp32 --cached-states exact --activations bf16 --weights original
 ```
 
-`python3 -m install.launcher serve` accepts the same flags (on `64 GB` Macs with `FP8` + multi-lane concurrency, use `--ple-memory 1G --expert-memory 23G --max-concurrent-requests 12` to maintain `normal` memory pressure). Omit `--lora-adapter` to serve base weights alone; omit `--draft-model` to run without DFlash2 speculative decoding.
+`python3 -m install.launcher serve` accepts the same flags (for `Qwen4-35B-FP8` on `64 GB` Macs with concurrency, pass `--expert-memory 23G --max-concurrent-requests 12` to maintain `normal` memory pressure). Omit `--lora-adapter` to serve base weights alone; `qwen4-mac` always requires a DFlash2 draft (omit `--draft-model` only if `RadixArk/Qwen4-35B-A3B-Dflash2` is already cached).
 
 For upstream `incoai/splash` desktop builds (`Splash.dmg` / Homebrew) and non-Qwen4 models:
 
