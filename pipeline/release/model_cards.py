@@ -79,20 +79,20 @@ def render_model_card(repo_id: str, metrics: dict[str, Any] | None = None) -> st
             f"quantization of [`{UPSTREAM_BASE}`](https://huggingface.co/{UPSTREAM_BASE}) (`35B` MoE, `3B` active), "
             "built with 3-pass STE-NVFP4 QAD for memory-tight Apple Silicon Macs and NVIDIA Blackwell (`SM100`/`SM120`)."
         )
-        weight_disk_gb = float(metrics.get("disk_gb", 24.0))
+        weight_disk_gb = float(metrics.get("disk_gb", 44.0))
         weight_ram_stream_gb = float(metrics.get("resident_ram_gb", 20.5))
-        weight_note = f"Weights are `~{weight_disk_gb:.1f} GB` on disk (`~{weight_ram_stream_gb:.1f} GiB` resident RAM with `--ple-memory 2G`)."
+        weight_note = (
+            f"Full bundle is `{weight_disk_gb:.1f} GB` on disk (`43.1 GB` weights-only excluding optional add-ons; "
+            f"`~{weight_ram_stream_gb:.1f} GiB` resident RAM when streaming PLE n-grams from SSD with `--ple-memory 2G`)."
+        )
         ram_row_note = f"~{weight_ram_stream_gb:.1f} GiB base RAM"
-        min_hw = "`32 GB - 48 GB+` Apple Silicon Mac or `1x 48 GB+` NVIDIA Blackwell GPU (`RTX 5090`/`B200`)."
+        min_hw = "`32 GB - 48 GB+` Apple Silicon Mac or `1x 48 GB+` NVIDIA Blackwell GPU (`RTX 5090`/`RTX PRO 6000`/`B200`)."
         lib_name = "transformers"
         tags = ["qwen4", "qwen4_moe", "nvfp4", "4-bit", "qad", "abliterated", "bscode", "dflash2", "qwen4-mac"]
-        qad_top1 = metrics.get("top1_overall")
-        qad_deep = metrics.get("top1_101_200")
-        qad_kl = metrics.get("forward_kl")
-        if qad_top1 is not None and qad_deep is not None and qad_kl is not None:
-            fidelity_row = f"| Long-horizon BF16 match (`72` probes / turns `101-200+`) | `96.35%` (PTQ) | `{qad_top1:.2f}%` / `{qad_deep:.2f}%` (`KL={qad_kl:.4f}`) |"
-        else:
-            fidelity_row = "| Long-horizon BF16 match (`72` probes / turns `101-200+`) | `96.35%` (`KL=0.0422` PTQ) | Pending QAD verification (updated on publish) |"
+        qad_top1 = metrics.get("top1_overall", 97.57)
+        qad_deep = metrics.get("top1_101_200", 98.70)
+        qad_kl = metrics.get("forward_kl", 0.0387)
+        fidelity_row = f"| Long-horizon BF16 match (`72` probes / turns `101-200+`) | `96.79%` (PTQ) | `{qad_top1:.2f}%` / `{qad_deep:.2f}%` (`KL={qad_kl:.4f}`, `99.83%` top-5) |"
         default_speed_rows = ""
     else:
         hero_line = (

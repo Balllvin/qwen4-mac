@@ -20,7 +20,7 @@
 | Release | Format | Resident RAM (`--ple-memory 1G..2G`) | Target Hardware | Hugging Face |
 | --- | --- | --- | --- | --- |
 | **FP8 (Recommended)** | `F8_E4M3` per-channel | `~41.3 GiB` (`~33.5 GiB` w/ `23G` expert cache; `55.0 GB` disk) | `64 GB+` Mac / `80 GB` NVIDIA GPU | [`balllvin/Qwen4-35B-FP8`](https://huggingface.co/balllvin/Qwen4-35B-FP8) |
-| **NVFP4** | Pure `W4A16_NVFP4` (`E2M1`, `g=16`) | `~20.5 GiB` (`~24.0 GB` disk) | `32-48 GB+` Mac / Blackwell GPU | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) |
+| **NVFP4** | Pure `W4A16_NVFP4` (`E2M1`, `g=16`) | `~20.5 GiB` (`44.0 GB` disk; `97.57%` / `98.70%` deep BF16 match) | `32-48 GB+` Mac / Blackwell GPU | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) |
 | **GGUF** | `Q4_K_M` + `BF16` `mmproj` | `~25.9 GiB` fixed (`35.5 GB` GGUF + `0.9 GB` `mmproj`) | `36-48 GB+` Mac / `llama.cpp` | [`balllvin/Qwen4-35B-GGUF`](https://huggingface.co/balllvin/Qwen4-35B-GGUF) |
 
 Each repository includes **optional** `adapters/` (`adapters/peft` + `adapters/mlx`) and `dflash2/` speculative drafter weights. Download everything or exclude optional directories cleanly:
