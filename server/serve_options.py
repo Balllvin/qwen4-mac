@@ -229,6 +229,7 @@ def parse_cache_dir(value):
 # A loop adapter's files, as Looped-Qwen4-35B-A3B ships each of its adapters
 # in a folder of its own (mlx/default_t2, mlx/default_t3).
 LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
+LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
 
 
 @dataclass(frozen=True)
@@ -244,9 +245,20 @@ class HubLoopAdapter:
         return f"{self.repo}:{self.folder}"
 
 
-def parse_loop_adapter(value):
+@dataclass(frozen=True)
+class HubLoraAdapter:
+    """A QSA PEFT LoRA adapter's folder in a Hub repository, OWNER/REPO:FOLDER."""
+
+    repo: str
+    folder: str
+
+    def __str__(self):
+        return f"{self.repo}:{self.folder}"
+
+
+def _parse_hub_adapter(value, manifest_name, hub_cls):
     path = Path(value).expanduser().absolute()
-    if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
+    if value.strip() and (path / manifest_name).is_file():
         return path
     repo, colon, folder = value.partition(":")
     folder = folder.strip("/")
@@ -256,11 +268,19 @@ def parse_loop_adapter(value):
         and folder
         and ".." not in folder.split("/")
     ):
-        return HubLoopAdapter(repo, folder)
+        return hub_cls(repo, folder)
     raise argparse.ArgumentTypeError(
-        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
+        f"must name a folder holding {manifest_name}, or one of a Hub "
         "repository as OWNER/REPO:FOLDER"
     )
+
+
+def parse_loop_adapter(value):
+    return _parse_hub_adapter(value, LOOP_ADAPTER_FILES[0], HubLoopAdapter)
+
+
+def parse_lora_adapter(value):
+    return _parse_hub_adapter(value, LORA_ADAPTER_FILES[0], HubLoraAdapter)
 
 
 def parse_chat_template_file(value):
@@ -1093,6 +1113,20 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--loop-adapter"),
         needs="loops",
+    ),
+    ServeOption(
+        "--lora-adapter",
+        "requests",
+        dict(
+            type=parse_lora_adapter,
+            default=None,
+            metavar="FOLDER",
+            help="a Qwen4 PEFT LoRA adapter's folder (adapter_config.json and "
+            "adapter_model.safetensors), local or of a Hub repository as "
+            "OWNER/REPO:FOLDER, applied at exact precision over QSA "
+            "attention projections (default: none)",
+        ),
+        engine=EngineArgument("--lora-adapter"),
     ),
     ServeOption(
         "--verify-rows",

@@ -141,6 +141,24 @@ OPTIONS = {
             "looped:mlx/default_t2",
         ),
     ),
+    "--lora-adapter": values(
+        "--lora-adapter",
+        {
+            "owner/qwen4-fp8:adapters/peft": serve_options.HubLoraAdapter(
+                "owner/qwen4-fp8", "adapters/peft"
+            ),
+            "owner/qwen4-fp8:/adapters/peft/": serve_options.HubLoraAdapter(
+                "owner/qwen4-fp8", "adapters/peft"
+            ),
+        },
+        (
+            "",
+            "owner/qwen4-fp8",
+            "owner/qwen4-fp8:",
+            "owner/qwen4-fp8:../adapters",
+            "qwen4:adapters/peft",
+        ),
+    ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},

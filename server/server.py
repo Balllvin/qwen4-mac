@@ -1286,16 +1286,24 @@ def parse_args(argv=None):
     return args
 
 
-def _loop_adapter_folder(adapter):
-    """The local folder --loop-adapter names: a Hub repository's
-    (serve_options.HubLoopAdapter) once its files are in the Hub cache,
-    fetched unless HF_HUB_OFFLINE is set; a local one as it is."""
-    if not isinstance(adapter, serve_options.HubLoopAdapter):
+def _adapter_folder(adapter, hub_type, files):
+    """The local folder an adapter argument names: a Hub repository's
+    once its files are in the Hub cache, fetched unless HF_HUB_OFFLINE is set;
+    a local one as it is."""
+    if not isinstance(adapter, hub_type):
         return adapter
     from install import hub
 
-    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+    names = [f"{adapter.folder}/{name}" for name in files]
     return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
+
+
+def _loop_adapter_folder(adapter):
+    return _adapter_folder(adapter, serve_options.HubLoopAdapter, serve_options.LOOP_ADAPTER_FILES)
+
+
+def _lora_adapter_folder(adapter):
+    return _adapter_folder(adapter, serve_options.HubLoraAdapter, serve_options.LORA_ADAPTER_FILES)
 
 
 def _sampling_defaults(family, args):
@@ -1476,6 +1484,7 @@ def main():
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
         args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
+        args.lora_adapter = _lora_adapter_folder(args.lora_adapter)
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):

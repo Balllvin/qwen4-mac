@@ -10,6 +10,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
@@ -49,6 +50,21 @@ struct QwenGdnWeights final {
   ops::GdnHeadOrder outputHeadOrder = ops::GdnHeadOrder::Grouped;
 };
 
+struct QwenAttentionLora final {
+  std::optional<ops::LoraAdapter> q;
+  std::optional<ops::LoraAdapter> k;
+  std::optional<ops::LoraAdapter> v;
+  std::optional<ops::LoraAdapter> o;
+
+  [[nodiscard]] uint32_t maxRank() const noexcept {
+    uint32_t rank = 0;
+    for (const auto &slot : {q, k, v, o}) {
+      if (slot) rank = std::max(rank, slot->rank);
+    }
+    return rank;
+  }
+};
+
 struct QwenAttentionWeights final {
   ops::Projection inputProjection;
   ops::NormWeights queryNorm;
@@ -57,6 +73,7 @@ struct QwenAttentionWeights final {
   // The layer's learned sinks, an F32 per query head, of a geometry whose
   // attention adds them (ops::AttentionPlan::sinks); none otherwise.
   metal::MetalBuffer sinks{};
+  QwenAttentionLora lora{};
 };
 
 using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
@@ -127,6 +144,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
+  uint32_t loraRank = 0;
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
@@ -319,6 +337,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer attentionStatistics;
   metal::MetalBuffer attentionHidden;
   metal::MetalBuffer attentionOutput;
+  metal::MetalBuffer loraScratch;
   metal::MetalBuffer ropeCos;
   metal::MetalBuffer ropeSin;
   // The RoPE inverse frequencies the tables were made of (rotaryPairs).
@@ -449,6 +468,8 @@ template <class Layer> [[nodiscard]] std::optional<ops::SwiGluProjections> dense
 template <class Mixer> void includeMixer(QwenTargetGeometry &geometry, const Mixer &mixer) {
   geometry.include(mixer.inputProjection);
   geometry.include(mixer.outputProjection);
+  if constexpr (std::is_same_v<Mixer, QwenAttentionWeights>)
+    geometry.loraRank = std::max(geometry.loraRank, mixer.lora.maxRank());
 }
 inline void includeMixer(QwenTargetGeometry &geometry, const QwenMixerWeights &mixer) {
   std::visit([&](const auto &kind) { includeMixer(geometry, kind); }, mixer);

@@ -6,6 +6,8 @@
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
@@ -314,6 +316,17 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  const uint32_t qOut = (geometry_.attentionGate ? 2u : 1u) * geometry_.attentionWidth;
+  const uint32_t kvWidth = geometry_.attentionKvHeads * geometry_.attentionHeadDimension;
+  if (mixer.lora.q)
+    ops::Lora::add(step.graph, b.normalized, b.fullPacked, b.loraScratch, *mixer.lora.q, step.rows,
+                   geometry_.hiddenSize, geometry_.packedFullWidth, 0);
+  if (mixer.lora.k)
+    ops::Lora::add(step.graph, b.normalized, b.fullPacked, b.loraScratch, *mixer.lora.k, step.rows,
+                   geometry_.hiddenSize, geometry_.packedFullWidth, qOut);
+  if (mixer.lora.v)
+    ops::Lora::add(step.graph, b.normalized, b.fullPacked, b.loraScratch, *mixer.lora.v, step.rows,
+                   geometry_.hiddenSize, geometry_.packedFullWidth, qOut + kvWidth);
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
@@ -375,10 +388,14 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
     residual = b.normalized;
   }
+  const metal::MetalBuffer outRows = output.rows;
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
               .scratch = b.linearScratch, .prepared = hidden},
              mixer.outputProjection, outputPlan);
+  if (mixer.lora.o)
+    ops::Lora::add(step.graph, b.attentionHidden, outRows, b.loraScratch, *mixer.lora.o, step.outputRows(),
+                   geometry_.attentionWidth, geometry_.hiddenSize, 0);
 }
 
 // The norm writes the rows as the FFN's first plan takes them (swiGluInput):
@@ -429,8 +446,7 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
 
 ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
   const ops::LinearPlan plan = linear.plan(vocabularyProjection(), rows);
-  return plan.configuration().tile != ops::LinearTile::GgufPrefill &&
-                 plan.configuration().tile != ops::LinearTile::GgufPrefillInt8
+  return !plan.usesPrefillTile()
              ? plan.input()
              : ops::LinearInput::Plain;
 }
@@ -440,8 +456,7 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
                          ops::PreparedInput prepared) const {
   const ops::Projection &head = vocabularyProjection();
   const ops::LinearPlan plan = linear.plan(head, rows);
-  if (plan.configuration().tile != ops::LinearTile::GgufPrefill &&
-      plan.configuration().tile != ops::LinearTile::GgufPrefillInt8) {
+  if (!plan.usesPrefillTile()) {
     linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
                plan);
   } else {

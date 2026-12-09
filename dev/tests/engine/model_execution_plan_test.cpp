@@ -220,8 +220,10 @@ void checkGateUpLayers() {
         uint32_t storage = 0;
         for (const auto &shape : geometry.target.decodeProjections)
           storage = std::max(storage, plans.decodeLinear().storageRows(rows, shape));
+        const bool wideFallback =
+            rows > 48 && uint64_t{up.outputSize / GGUF_TILE_COLUMNS} >= 8 * uint64_t{device.gpuCoreCount};
         require(pair.configuration().tile ==
-                        (family == 9 ? ops::LinearTile::GgufStaged : ops::LinearTile::GgufMatrix) &&
+                        (family == 9 || wideFallback ? ops::LinearTile::GgufStaged : ops::LinearTile::GgufMatrix) &&
                     pair.storageRows() <= storage,
                 "a gate/up pair with an F16 gate did not run its device's tile within the decode storage");
         require(scratch.input >= paired.input && scratch.sums >= paired.sums && scratch.partials >= paired.partials &&
@@ -968,7 +970,7 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
                               {396'541'952, 388'612'096}, {807'010'304, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'156'736, 179'830'784}, {593'559'552, 590'446'592, 590'233'600});
+                              {183'156'736, 179'830'784}, {595'918'848, 592'805'888, 592'592'896});
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
     checkTargetArenaTransientAliasing("Qwen3.5-122B",

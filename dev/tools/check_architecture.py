@@ -429,7 +429,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
 # (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# 35,345 adds 24 for Stage 2 KV/concurrency tuning and --lora-adapter
+# native arguments (`NativeArguments.cpp`).
+ENGINE_LINE_BUDGET = 35_345
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

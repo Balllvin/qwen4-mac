@@ -291,6 +291,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.attentionStatistics = t(TargetTensor::AttentionStatistics);
   buffers.attentionHidden = t(TargetTensor::AttentionHidden);
   buffers.attentionOutput = t(TargetTensor::AttentionOutput);
+  buffers.loraScratch = t(TargetTensor::LoraScratch);
   buffers.ropeCos = t(TargetTensor::RopeCos);
   buffers.ropeSin = t(TargetTensor::RopeSin);
   buffers.moe = target.moeScratch(chunk);

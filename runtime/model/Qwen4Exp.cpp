@@ -1,6 +1,7 @@
 #include "Qwen4Exp.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Qwen4Lora.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsImage.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -219,7 +220,7 @@ SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout) {
 }
 
 Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                    const QwenTargetFiles &files, Qwen4LoopFiles *adapter) {
+                                    const QwenTargetFiles &files, Qwen4LoraFiles *lora, Qwen4LoopFiles *adapter) {
   requireQwen4Layout(layout);
   if (layout.looped() != (adapter != nullptr))
     throw WeightStoreError("a looped Qwen4 layout loads with its loop adapter, and only it");
@@ -288,6 +289,15 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
         if (adapter) {
           WeightFile file = adapter->open();
           result.loop = readQwen4Loop(file, layout);
+          result.files.push_back(file.record());
+        }
+        if (lora) {
+          WeightFile file = lora->open();
+          const std::vector<QwenAttentionLora> adapters = readQwen4Lora(file, layout);
+          for (uint32_t layerIdx = 0; layerIdx < result.layers.size(); ++layerIdx) {
+            if (auto *attention = std::get_if<QwenAttentionWeights>(&result.layers[layerIdx].mixer))
+              attention->lora = adapters[layerIdx];
+          }
           result.files.push_back(file.record());
         }
         return result;

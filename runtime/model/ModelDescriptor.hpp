@@ -70,6 +70,8 @@ struct ModelDescriptor final {
   // The folder of a looped Qwen4's adapter (withLoopAdapter), whose loop its
   // target's layout runs.
   std::optional<std::filesystem::path> loopAdapter;
+  // The folder of a Qwen4 QSA PEFT LoRA adapter (withLoraAdapter).
+  std::optional<std::filesystem::path> loraAdapter;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -111,6 +113,8 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` with the PEFT QSA LoRA adapter in `adapter` (model/Qwen4Lora.hpp).
+[[nodiscard]] ModelDescriptor withLoraAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

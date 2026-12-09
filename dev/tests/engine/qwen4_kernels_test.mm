@@ -32,7 +32,10 @@
 #include "../../../runtime/model/Qwen4Steps.hpp"
 #include "../../../runtime/ops/BlockIndexer.hpp"
 #include "../../../runtime/ops/HyperConnection.hpp"
+#include "../../../runtime/ops/Lora.hpp"
 #include "../../../runtime/ops/NgramEmbedding.hpp"
+#include "../../../runtime/model/Qwen4Lora.hpp"
+#include "../../../runtime/model/WeightImages.hpp"
 #include "../../../runtime/ops/PagedAttention.hpp"
 #include "../../../runtime/ops/RoPE.hpp"
 #include "../../../runtime/ops/Sampling.hpp"
@@ -54,6 +57,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -2604,6 +2608,105 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
+// QSA PEFT LoRA accumulation (kernels/shared/lora.metal, ops::Lora, and
+// model/Qwen4Lora.mm) against an fp64 CPU reference across BF16, F16, and F32.
+void loraAdapterTest(MetalBackend &backend) {
+  std::mt19937 rng(73);
+  const uint32_t inW = 512, outW = 768, stride = 1536, offset = 512;
+  const float scale = 2.0f;
+  for (const ops::LoraDtype dtype : {ops::LoraDtype::BFloat16, ops::LoraDtype::Float16, ops::LoraDtype::Float32}) {
+    for (const uint32_t rank : {16u, 32u}) {
+      for (const uint32_t rows : {1u, 7u, 16u, 64u, 128u}) {
+        const std::vector<uint16_t> xBf = bf16s(randoms(rng, rows * inW, 0.25f));
+        const std::vector<uint16_t> yInitBf = bf16s(randoms(rng, rows * stride, 0.25f));
+        const std::vector<float> aFloat = randoms(rng, rank * inW, 0.05f);
+        const std::vector<float> bFloat = randoms(rng, outW * rank, 0.05f);
+
+        std::vector<double> aRef(rank * inW), bRef(outW * rank);
+        MetalBuffer aBuf, bBuf;
+        if (dtype == ops::LoraDtype::BFloat16) {
+          std::vector<uint16_t> aBf = bf16s(aFloat), bBf = bf16s(bFloat);
+          for (size_t i = 0; i < aRef.size(); ++i) aRef[i] = f32(aBf[i]);
+          for (size_t i = 0; i < bRef.size(); ++i) bRef[i] = f32(bBf[i]);
+          aBuf = upload(backend, aBf);
+          bBuf = upload(backend, bBf);
+        } else if (dtype == ops::LoraDtype::Float16) {
+          std::vector<uint16_t> aF16(aFloat.size()), bF16(bFloat.size());
+          for (size_t i = 0; i < aFloat.size(); ++i) {
+            const __fp16 h = static_cast<__fp16>(aFloat[i]);
+            aRef[i] = static_cast<double>(h);
+            std::memcpy(&aF16[i], &h, 2);
+          }
+          for (size_t i = 0; i < bFloat.size(); ++i) {
+            const __fp16 h = static_cast<__fp16>(bFloat[i]);
+            bRef[i] = static_cast<double>(h);
+            std::memcpy(&bF16[i], &h, 2);
+          }
+          aBuf = upload(backend, aF16);
+          bBuf = upload(backend, bF16);
+        } else {
+          for (size_t i = 0; i < aRef.size(); ++i) aRef[i] = aFloat[i];
+          for (size_t i = 0; i < bRef.size(); ++i) bRef[i] = bFloat[i];
+          aBuf = upload(backend, aFloat);
+          bBuf = upload(backend, bFloat);
+        }
+
+        const MetalBuffer xBuf = upload(backend, xBf);
+        const MetalBuffer outBuf = upload(backend, yInitBf);
+        const MetalBuffer scBuf = scratch(backend, uint64_t{rows} * rank * sizeof(float));
+        const ops::LoraAdapter adapter{aBuf, bBuf, inW, outW, rank, scale, dtype};
+        CommandGraph graph;
+        ops::Lora::add(graph, xBuf, outBuf, scBuf, adapter, rows, inW, stride, offset);
+        run(backend, graph);
+
+        const std::vector<uint16_t> gotBf = download<uint16_t>(outBuf, rows * stride);
+        bool match = true;
+        for (uint32_t row = 0; row < rows && match; ++row) {
+          std::vector<double> hidden(rank, 0.0);
+          for (uint32_t r = 0; r < rank; ++r)
+            for (uint32_t k = 0; k < inW; ++k)
+              hidden[r] += double(f32(xBf[uint64_t{row} * inW + k])) * aRef[uint64_t{r} * inW + k];
+          for (uint32_t c = 0; c < stride; ++c) {
+            const uint64_t idx = uint64_t{row} * stride + c;
+            if (c < offset || c >= offset + outW) {
+              if (gotBf[idx] != yInitBf[idx]) match = false;
+            } else {
+              const uint32_t outCol = c - offset;
+              double acc = 0.0;
+              for (uint32_t r = 0; r < rank; ++r) acc += hidden[r] * bRef[uint64_t{outCol} * rank + r];
+              const double want = double(f32(yInitBf[idx])) + double(scale) * acc;
+              if (!closeBf16(f32(gotBf[idx]), want)) match = false;
+            }
+          }
+        }
+        check(match, "lora dtype=" + std::to_string(int(dtype)) + " r=" + std::to_string(rank) +
+                         " rows=" + std::to_string(rows));
+      }
+    }
+  }
+
+  const std::filesystem::path bscode("/Users/alvin/src/BrainSpa/lab/qwen4-bscode-adapter/checkpoints/bscode_adapter_v2");
+  if (std::filesystem::exists(bscode)) {
+    model::WeightImages images(backend, "test");
+    model::Qwen4LoraFiles files(backend, images, bscode, model::kQwen4_35BLayout);
+    model::WeightFile wf = files.open();
+    const std::vector<model::QwenAttentionLora> loaded = model::readQwen4Lora(wf, model::kQwen4_35BLayout);
+    bool ok = loaded.size() == model::kQwen4_35BLayout.layers;
+    for (uint32_t layer = 0; layer < model::kQwen4_35BLayout.layers && ok; ++layer) {
+      if (model::kQwen4_35BLayout.isFullAttentionLayer(layer)) {
+        const auto &att = loaded[layer];
+        if (!att.q || !att.k || !att.v || !att.o || att.maxRank() != 32 || att.q->scale != 2.0f ||
+            att.q->dtype != ops::LoraDtype::Float32) {
+          ok = false;
+        }
+      } else if (loaded[layer].maxRank() != 0) {
+        ok = false;
+      }
+    }
+    check(ok, "lora bscode_adapter_v2 peft loader");
+  }
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2693,6 +2796,7 @@ int main(int argc, const char *argv[]) {
         pleHashTreeRows(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
+        loraAdapterTest(backend);
       }
     } catch (const std::exception &error) {
       std::cerr << "qwen4 kernel test error: " << error.what() << '\n';

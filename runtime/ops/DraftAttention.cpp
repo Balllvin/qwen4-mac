@@ -240,7 +240,10 @@ void DraftAttention::addDecode(
       buffers.persistentKeys.size() != kMaximumLanes ||
       buffers.persistentValues.size() != kMaximumLanes)
     throw std::invalid_argument("invalid draft attention geometry");
-  requireBytes(buffers.groupedQueries, workspace.groupedQueriesBytes, "draft grouped queries");
+  const bool singleSplitDirect = plan.splits() == 1 && static_cast<bool>(buffers.output);
+  requireBytes(buffers.groupedQueries,
+               singleSplitDirect ? queryRowsBytes(plan) : workspace.groupedQueriesBytes,
+               "draft grouped queries");
   requireBytes(buffers.queryKeys, workspace.queryKeysBytes, "draft query keys");
   requireBytes(buffers.queryValues, workspace.queryValuesBytes, "draft query values");
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -257,7 +260,7 @@ void DraftAttention::addDecode(
       laneAddressTable(buffers.persistentKeys.first(lanes), buffers.persistentValues.first(lanes));
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
-  if (plan.splits() == 1 && buffers.output) {
+  if (singleSplitDirect) {
     requireBytes(buffers.output, queryRowsBytes(plan), "draft attention output");
     bindings.push_back(buffers.output);
     graph.add(kernelName("draft_attention_bf16_single", shape) + (shape.causal ? "_causal" : ""),

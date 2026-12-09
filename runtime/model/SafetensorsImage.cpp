@@ -301,8 +301,10 @@ public:
     const QuantFormat &format = kQuantFormats[GGUF_FMT_BF1664];
     TensorRows result = this->rows(module, values, format.ggml_type, rows, ggufRowBytes(format, columns));
     result.float8RowBytes = columns;
-    if (checkpoint_.find(scale)) {
-      const SourceTensor &g = scalar(scale, {"F32", "BF16"});
+    const std::string perShard = module + ".weight_scale";
+    const std::string &scaleName = checkpoint_.find(perShard) ? perShard : scale;
+    if (checkpoint_.find(scaleName)) {
+      const SourceTensor &g = scalar(scaleName, {"F32", "BF16"});
       result.scale = {g.file, g.offset, g.bytes, rows, g.dtype == "BF16", false};
     }
     return result;

@@ -325,6 +325,9 @@ public:
   [[nodiscard]] LinearConfig configuration() const noexcept { return config_; }
   [[nodiscard]] FloatOutput destination() const noexcept { return destination_; }
   [[nodiscard]] uint32_t storageRows() const noexcept;
+  [[nodiscard]] bool usesPrefillTile() const noexcept {
+    return config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8;
+  }
   // The layout the producer of this plan's input writes. A rotated
   // projection prepares its table from the rotated rows itself
   // (LinearGguf.cpp), so its producer writes plain rows.

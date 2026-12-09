@@ -2,6 +2,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Qwen4Lora.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -73,9 +74,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const Mod
 }
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
+  std::optional<Qwen4LoraFiles> lora;
+  if (descriptor.loraAdapter) lora.emplace(backend, images, *descriptor.loraAdapter, layout);
   std::optional<Qwen4LoopFiles> adapter;
   if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
-  return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
+  return loadQwen4ExpWeights(backend, layout, files, lora ? &*lora : nullptr, adapter ? &*adapter : nullptr);
 }
 
 } // namespace

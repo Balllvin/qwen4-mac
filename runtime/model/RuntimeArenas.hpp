@@ -258,6 +258,7 @@ enum class TargetTensor : uint32_t {
   AttentionStatistics,
   AttentionHidden,
   AttentionOutput,
+  LoraScratch,
   RopeCos,
   RopeSin,
   // One tensor per ops::kMoeScratchFields entry, in its order (moeScratchTensor).
@@ -347,6 +348,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::AttentionPartials:
   case TargetTensor::AttentionStatistics:
   case TargetTensor::AttentionHidden:
+  case TargetTensor::LoraScratch:
     return TargetPhase::Attention;
   case TargetTensor::Intermediate:
     return TargetPhase::DenseFfn;
