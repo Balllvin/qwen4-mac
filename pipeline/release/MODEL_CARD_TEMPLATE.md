@@ -26,10 +26,10 @@ This template defines the structure and tone for all model cards in `Balllvin/qw
    - Sentence 1: Single concrete minimum per platform with no vague qualifiers (for FP8 on 64 GB Mac, note `--expert-memory 23G` for 33.5 GiB RAM).
    - Sentence 2: Explicit disk size breakdown plus `the rest is the n-gram table, kept on SSD because loading it into RAM adds no speed.`
 3. **Memory table (`| KV cache | Model | 256K | 512K | 1M |`)**
-   - Subhead states runtime and units (`Total resident RAM in GiB under qwen4-mac (KV cache in parentheses):`).
+   - Subhead recommends `NVFP4` KV cache explicitly, states the multi-agent `256K` KV budget, and states units (`We recommend NVFP4 KV cache (1.56 GiB per 256K context; 5 parallel 256K agents use 7.8 GiB KV). Total resident RAM in GiB under qwen4-mac (KV cache in parentheses):`).
    - Rows: `NVFP4 (recommended)`, `INT8`, `BF16`. Note `--kv-format` in `qwen4-mac` accepts `nvfp4`, `int8`, or `bf16`.
 4. **Benchmarks (2 unambiguous tables, no tautological BF16 self-row)**
-   - **Table 1 (`Accuracy and speed vs full BF16`):** Lead-in states probe count and hardware/unit once (`Agreement vs full BF16 on 72 probes (up to 200+ turns) and Apple M5 Pro (64 GB) speed in tok/s (qwen4-mac, NVFP4 KV, DFlash2).`). Header: `| Model | Top-1 match (all / 101-200+ turns) | Forward KL | Decode (C=1) | Prefill (4.4K) | Batch (C=8 / C=12) |`.
+   - **Table 1 (`Accuracy and speed vs full BF16`):** Lead-in states probe count and hardware/unit once (`Agreement vs full BF16 on 72 probes (up to 200+ turns) and Apple M5 Pro (64 GB) speed in tok/s (qwen4-mac, NVFP4 KV, DFlash2).`). Header: `| Model | Top-1 match (all / 101-200+ turns) | Forward KL | Decode (C=1) | Prefill (4.4K) | Batch |` with concurrency annotated per number (`(C=5)`, `(C=8)`, `(C=12)`).
    - **Table 2 (`Coding and agent benchmarks`):** Lead-in states only `Evaluated on full BF16 without and with the optional adapter.` Headers: `| Benchmark | Base | Base + Adapter |`. Keep task counts and score scales in row labels without repeating `effort` or `(BF16)`.
 5. **Download options**
    - Four copy-paste `huggingface-cli download` commands (all, base only, base + adapters, base + dflash2).

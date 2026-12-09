@@ -47,9 +47,9 @@ def render_model_card(repo_id: str, metrics: dict[str, Any] | None = None) -> st
     short = m["short"]
     prec = m["prec"]
 
-    nvfp4_c1 = metrics.get("nvfp4_decode_tok_s") or (metrics.get("decode_tok_s") if prec == "NVFP4" else None) or 123.0
-    nvfp4_prefill = metrics.get("nvfp4_prefill_tok_s") or (metrics.get("prefill_tok_s") if prec == "NVFP4" else None) or 1765.4
-    nvfp4_c8 = metrics.get("nvfp4_conc8_tok_s") or (metrics.get("conc8_tok_s") if prec == "NVFP4" else None) or 329.2
+    nvfp4_c1 = metrics.get("nvfp4_decode_tok_s") or (metrics.get("decode_tok_s") if prec == "NVFP4" else None) or 96.4
+    nvfp4_prefill = metrics.get("nvfp4_prefill_tok_s") or (metrics.get("prefill_tok_s") if prec == "NVFP4" else None) or 2320.8
+    nvfp4_c5 = metrics.get("nvfp4_conc5_tok_s") or (metrics.get("conc5_tok_s") if prec == "NVFP4" else None) or 252.6
     nvfp4_c12 = metrics.get("nvfp4_conc12_tok_s") or (metrics.get("conc12_tok_s") if prec == "NVFP4" else None) or 357.0
     nvfp4_top1 = float(metrics.get("nvfp4_top1_overall", metrics.get("top1_overall", 97.57)))
     nvfp4_deep = float(metrics.get("nvfp4_top1_101_200", metrics.get("top1_101_200", 98.70)))
@@ -57,7 +57,7 @@ def render_model_card(repo_id: str, metrics: dict[str, Any] | None = None) -> st
 
     nvfp4_speed_str = f"{float(nvfp4_c1):.1f}" if nvfp4_c1 is not None else "Pending"
     nvfp4_prefill_str = f"{float(nvfp4_prefill):,.1f}" if nvfp4_prefill is not None else "-"
-    nvfp4_batch_str = f"{float(nvfp4_c8):.1f} / {float(nvfp4_c12):.1f}" if (nvfp4_c8 and nvfp4_c12) else "-"
+    nvfp4_batch_str = f"{float(nvfp4_c5):.1f} (C=5) / {float(nvfp4_c12):.1f} (C=12)" if (nvfp4_c5 and nvfp4_c12) else "-"
 
     fp8_label = "[FP8](https://huggingface.co/balllvin/Qwen4-35B-FP8)"
     nvfp4_label = "[NVFP4](https://huggingface.co/balllvin/Qwen4-35B-NVFP4)"
@@ -89,7 +89,7 @@ git clone {GITHUB_REPO}.git && cd qwen4-mac && make all
   --draft-model "$HOME/models/{short}/dflash2" \\
   --lora-adapter "$HOME/models/{short}/adapters/peft" \\
   --offline --host 127.0.0.1 --port 8097 \\
-  --max-context 262144 --ple-memory 1G --kv-format nvfp4 \\
+  --max-context 262144 --ple-memory 1G --kv-format nvfp4 --max-concurrent-requests 5 \\
   --state-format fp32 --cached-states exact --activations bf16 --weights original
 ```
 
@@ -257,7 +257,7 @@ tags:
 
 {hw_and_size}
 
-Total resident RAM in GiB under `qwen4-mac` (KV cache in parentheses):
+We recommend NVFP4 KV cache (1.56 GiB per 256K context; 5 parallel 256K agents use 7.8 GiB KV). Total resident RAM in GiB under `qwen4-mac` (KV cache in parentheses):
 
 | KV cache | Model | 256K | 512K | 1M |
 | --- | ---: | ---: | ---: | ---: |
@@ -271,10 +271,10 @@ Total resident RAM in GiB under `qwen4-mac` (KV cache in parentheses):
 
 Agreement vs full BF16 on 72 probes (up to 200+ turns) and Apple M5 Pro (64 GB) speed in tok/s (`qwen4-mac`, NVFP4 KV, DFlash2).
 
-| Model | Top-1 match (all / 101-200+ turns) | Forward KL | Decode (C=1) | Prefill (4.4K) | Batch (C=8 / C=12) |
+| Model | Top-1 match (all / 101-200+ turns) | Forward KL | Decode (C=1) | Prefill (4.4K) | Batch |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | {nvfp4_label} | {nvfp4_top1:.2f}% / {nvfp4_deep:.2f}% | {nvfp4_kl:.4f} | {nvfp4_speed_str} | {nvfp4_prefill_str} | {nvfp4_batch_str} |
-| {fp8_label} | 97.92% / 97.92% | 0.0155 | 143.7 (90.9 w/ 23G cap) | 2,194.6 | 234.9 / 259.8 |
+| {fp8_label} | 97.92% / 97.92% | 0.0155 | 143.7 (90.9 w/ 23G cap) | 2,194.6 | 234.9 (C=8) / 259.8 (C=12) |
 | {gguf_label} | - | - | 173.5 | - | 389.4 (C=8) |
 
 ### Coding and agent benchmarks
@@ -356,9 +356,11 @@ def verify_all() -> int:
             "--lora-adapter",
             "--draft-model",
             "docs/AGENT_OPTIMIZATION.md",
+            "We recommend NVFP4 KV cache",
             GITHUB_REPO,
         ):
             assert s in card, f"missing {s!r} in {repo}"
+    assert "--max-concurrent-requests 5" in render_model_card("balllvin/Qwen4-35B-NVFP4")
     assert "--quantization fp8" not in render_model_card("balllvin/Qwen4-35B-FP8")
     assert "--quantization fp8" not in render_model_card("balllvin/Qwen4-35B-NVFP4")
     assert "--quantization fp8" not in render_model_card("balllvin/Qwen4-35B-GGUF")

@@ -36,6 +36,7 @@ Measured end-to-end on a 20-core Apple M5 Pro (64 GB unified memory, `NVFP4` KV 
 
 | Configuration | `C=1` Decode | `4.4K` Prefill | `C=4` Agg Wall | `C=8` Agg Wall | `C=12` Agg Wall |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| `Qwen4-35B-NVFP4` + adapter (`--ple-memory 1G --max-concurrent-requests 5`, `normal` pressure) | 96.4 tok/s (`99.7` engine) | 2,320.8 tok/s (`7.3K`: 2,398.9) | 250.7 tok/s (`C=2`: 135.5 / `C=3`: 195.1) | - | `C=5`: 252.6 tok/s |
 | `Qwen4-35B-NVFP4` + adapter (`--ple-memory 1G --max-concurrent-requests 16`, `normal` pressure) | 123.0 tok/s warm (`169.4` peak) | 1,765.4 tok/s | 242.3 tok/s | 329.2 tok/s | 357.0 tok/s (`C=16`: 436.9) |
 | `Qwen4-35B-GGUF` (`Q4_K_M` + `dflash2`) | 173.5 tok/s (`157.4` wall) | - | 293.3 tok/s | 389.4 tok/s | - |
 | `Qwen4-35B-FP8` (resident experts, `--ple-memory 2G`) | 143.7 tok/s (`132.3` wall) | - | - | - | - |
@@ -61,7 +62,7 @@ Serve `Qwen4-35B-NVFP4` locally with `NVFP4` KV cache, optional `--lora-adapter`
   --draft-model ~/models/Qwen4-35B-NVFP4/dflash2 \
   --lora-adapter ~/models/Qwen4-35B-NVFP4/adapters/peft \
   --offline --host 127.0.0.1 --port 8097 \
-  --max-context 262144 --ple-memory 1G --kv-format nvfp4 \
+  --max-context 262144 --ple-memory 1G --kv-format nvfp4 --max-concurrent-requests 5 \
   --state-format fp32 --cached-states exact --activations bf16 --weights original
 ```
 

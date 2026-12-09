@@ -161,7 +161,9 @@ def test_model_cards_math_repos_and_no_em_dash() -> None:
         assert '--exclude "dflash2/*" "adapters/*"' in card
         assert "--lora-adapter" in card
         assert "--draft-model" in card
+        assert "We recommend NVFP4 KV cache" in card
         assert "docs/AGENT_OPTIMIZATION.md" in card
+    assert "--max-concurrent-requests 5" in model_cards.render_model_card("balllvin/Qwen4-35B-NVFP4")
 
     assert "--quantization fp8" not in model_cards.render_model_card("balllvin/Qwen4-35B-FP8")
     assert "--quantization fp8" not in model_cards.render_model_card("balllvin/Qwen4-35B-NVFP4")
