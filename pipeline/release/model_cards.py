@@ -61,11 +61,11 @@ def render_model_card(repo_id: str, metrics: dict[str, Any] | None = None) -> st
 
     fp8_label = "[FP8](https://huggingface.co/balllvin/Qwen4-35B-FP8)"
     nvfp4_label = "[NVFP4](https://huggingface.co/balllvin/Qwen4-35B-NVFP4)"
-    gguf_label = "[GGUF Q4_K_M](https://huggingface.co/balllvin/Qwen4-35B-GGUF)"
+    gguf_label = "[4-bit GGUF](https://huggingface.co/balllvin/Qwen4-35B-GGUF)"
 
     if prec == "NVFP4":
         intro = (
-            f"{short} is a 4-bit `W4A16_NVFP4` quantization of "
+            f"{short} is a 4-bit NVFP4 quantization of "
             f"[`{UPSTREAM_BASE}`](https://huggingface.co/{UPSTREAM_BASE}) (35B MoE, 3B active). "
             "It includes optional coding and agent adapters (PEFT, MLX) and a DFlash2 speculative drafter (skip either with `--exclude` below)."
         )
@@ -125,7 +125,7 @@ vllm serve "$HOME/models/{short}-vllm" --quantization modelopt --max-model-len "
 ```"""
     elif prec == "FP8":
         intro = (
-            f"{short} is an 8-bit `F8_E4M3` quantization of "
+            f"{short} is an 8-bit FP8 quantization of "
             f"[`{UPSTREAM_BASE}`](https://huggingface.co/{UPSTREAM_BASE}) (35B MoE, 3B active). "
             "It includes optional coding and agent adapters (PEFT, MLX) and a DFlash2 speculative drafter (skip either with `--exclude` below)."
         )
@@ -186,8 +186,8 @@ vllm serve "$HOME/models/{short}-vllm" --dtype bfloat16 --max-model-len "$PHYS_C
 Under `SGLang`, pass `--model-path "$HOME/models/{short}-vllm" --context-length "$PHYS_CTX" --lora-paths adapter="$HOME/models/{short}/adapters/peft"`."""
     else:
         intro = (
-            f"{short} is a 4-bit `Q4_K_M` GGUF quantization of "
-            f"[`{UPSTREAM_BASE}`](https://huggingface.co/{UPSTREAM_BASE}) (35B MoE, 3B active), bundled with a BF16 vision `mmproj`. "
+            f"{short} is a 4-bit GGUF quantization of "
+            f"[`{UPSTREAM_BASE}`](https://huggingface.co/{UPSTREAM_BASE}) (35B MoE, 3B active). "
             "It includes optional coding and agent adapters (PEFT, MLX) and a DFlash2 speculative drafter (skip either with `--exclude` below)."
         )
         weight_ram_gb = float(metrics.get("resident_ram_gb", 25.9))
@@ -195,9 +195,9 @@ Under `SGLang`, pass `--model-path "$HOME/models/{short}-vllm" --context-length 
         bundle_disk_gb = float(metrics.get("disk_gb", 37.2))
         hw_and_size = (
             "Runs on a 36 GB+ Apple Silicon Mac (`qwen4-mac`) or 32 GB+ `llama.cpp` GPU/CPU host. "
-            f"Takes {weights_disk_gb + 0.9:.1f} GB on disk ({weights_disk_gb:.1f} GB GGUF + 0.9 GB `mmproj`; {bundle_disk_gb:.1f} GB with add-ons); the rest is the n-gram table, kept on SSD because loading it into RAM adds no speed."
+            f"Takes {weights_disk_gb + 0.9:.1f} GB on disk ({bundle_disk_gb:.1f} GB with add-ons); the rest is the n-gram table, kept on SSD because loading it into RAM adds no speed."
         )
-        gguf_label = "**GGUF Q4_K_M** (this model)"
+        gguf_label = "**4-bit GGUF** (this model)"
         lib_name = "gguf"
         tags = ["qwen4", "qwen4_moe", "gguf", "q4_k_m", "abliterated", "dflash2", "qwen4-mac"]
         tech_body = f"""### Apple Silicon (`Balllvin/qwen4-mac`, Metal 4)
@@ -339,6 +339,8 @@ def verify_all() -> int:
         assert "BS v2" not in card, f"stale adapter label in {repo}"
         assert "~97.9%" not in card, f"unverified GGUF proxy in {repo}"
         assert "Pending" not in card, f"unmeasured placeholder in {repo}"
+        assert "bundled with a BF16" not in card, f"confusing mmproj label in {repo}"
+        assert "GGUF Q4_K_M" not in card, f"redundant GGUF label in {repo}"
         assert "omit `--draft-model` to run without" not in card.lower(), f"false draft claim in {repo}"
         assert "bs=~/" not in card and "adapter=~/" not in card, f"unexpanded tilde after = in {repo}"
         assert card.startswith("---\n") and "\n---\n" in card[4:], f"invalid yaml in {repo}"

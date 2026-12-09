@@ -14,13 +14,13 @@ This template defines the structure and tone for all model cards in `Balllvin/qw
 8. Never version-label adapters (`v2`, `BS v2`, `r4`) in user-facing copy. Call them coding/agent adapters (`optional adapter`, `Base + Adapter`) and `DFlash2 speculative drafter`.
 9. Never include a `KV Size Ratio` column in memory tables. Put `GiB` and `KV` once in the table subhead.
 10. Connect disk vs RAM with one plain sentence: `the rest is the n-gram table, kept on SSD because loading it into RAM adds no speed.`
-11. Keep multi-file disk math explicit (`36.4 GB on disk (35.5 GB GGUF + 0.9 GB mmproj; 37.2 GB with add-ons)`).
+11. Keep disk math clean in the opener (`<WEIGHTS> GB on disk (<BUNDLE> GB with add-ons)`); put exact quant IDs (`Q4_K_M`, `W4A16_NVFP4`, `F8_E4M3`) and separate `mmproj` file details below `---`.
 12. Never repeat reference precision (`BF16`) in both a table lead-in and column headers (`Top-1 match (all / 101-200+ turns)` in Table 1; `Base` and `Base + Adapter` in Table 2). Never put unverified cross-engine estimates in a probe column; use `-` or `Pending`.
 
 ## Structure order
 
 1. **Title + 2-sentence intro**
-   - Sentence 1: `<MODEL_ID>` is a `<BITS> <FORMAT>` quantization of `<UPSTREAM_BASE>` (`<PARAMS>`, `<ACTIVE>` active).
+   - Sentence 1: `<MODEL_ID>` is a `<BITS> <FORMAT>` quantization of `<UPSTREAM_BASE>` (`<PARAMS>`, `<ACTIVE>` active), using one plain format name (`4-bit NVFP4`, `8-bit FP8`, `4-bit GGUF`) without sub-preset IDs or `mmproj` precision clutter.
    - Sentence 2: It includes optional coding and agent adapters (PEFT, MLX) and a DFlash2 speculative drafter (skip either with `--exclude` below).
 2. **Hardware and disk footprint (2 plain prose sentences, no bullets)**
    - Sentence 1: Single concrete minimum per platform with no vague qualifiers (for FP8 on 64 GB Mac, note `--expert-memory 23G` for 33.5 GiB RAM).

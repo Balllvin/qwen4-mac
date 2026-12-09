@@ -21,7 +21,7 @@
 | --- | --- | --- | --- | --- |
 | **FP8** | `F8_E4M3` per-channel | 41.3 GiB (`33.5 GiB` w/ `23G` expert cache; `54.0 GB` disk) | 64 GB+ Mac / 80 GB+ NVIDIA GPU | [`balllvin/Qwen4-35B-FP8`](https://huggingface.co/balllvin/Qwen4-35B-FP8) |
 | **NVFP4** | Pure `W4A16_NVFP4` (`E2M1`, `g=16`) | 20.8 GiB (`43.1 GB` weights / `44.0 GB` bundle; `97.57%` / `98.70%` deep BF16 match) | 32 GB+ Mac / 48 GB+ Blackwell GPU | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) |
-| **GGUF** | `Q4_K_M` + `BF16` `mmproj` | 25.9 GiB fixed (`35.5 GB` GGUF + `0.9 GB` `mmproj`) | 36 GB+ Mac / 32 GB+ `llama.cpp` | [`balllvin/Qwen4-35B-GGUF`](https://huggingface.co/balllvin/Qwen4-35B-GGUF) |
+| **GGUF** | 4-bit GGUF (`Q4_K_M`) | 25.9 GiB fixed (`36.4 GB` disk / `37.2 GB` bundle) | 36 GB+ Mac / 32 GB+ `llama.cpp` | [`balllvin/Qwen4-35B-GGUF`](https://huggingface.co/balllvin/Qwen4-35B-GGUF) |
 
 Each repository includes optional adapters (`adapters/peft` and `adapters/mlx`) and a DFlash2 speculative drafter (`dflash2`). Download everything or exclude optional directories cleanly:
 

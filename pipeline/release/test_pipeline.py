@@ -153,6 +153,8 @@ def test_model_cards_math_repos_and_no_em_dash() -> None:
         assert "BS v2" not in card
         assert "~97.9%" not in card
         assert "Pending" not in card
+        assert "bundled with a BF16" not in card
+        assert "GGUF Q4_K_M" not in card
         assert "omit `--draft-model` to run without" not in card.lower()
         assert "adapter=~/" not in card and "bs=~/" not in card
         assert f"{kv_nvfp4_256:.2f}" in card

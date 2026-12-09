@@ -11,7 +11,7 @@ Qwen4-35B-A3B splits into three memory components:
 1. **Weights (linear, attention, DeltaNet, MoE experts):**
    - `FP8` (`F8_E4M3` per-channel): 54.0 GB weights on disk (55.0 GB bundle), 41.3 GiB resident in RAM when streaming PLE (`33.5 GiB` with `--expert-memory 23G` on 64 GB Macs).
    - `NVFP4` (pure `W4A16_NVFP4`): 43.1 GB weights on disk (44.0 GB bundle), 20.8 GiB weights (`25.5 GiB` fixed runtime at 5 lanes; `26.3 GiB` at 16 lanes) in RAM when streaming PLE (`4.16M` KV token room at 5 lanes on 64 GB Macs; `5` parallel `256K` agents use only `7.8 GiB` `NVFP4` KV cache).
-   - `GGUF` (`Q4_K_M`): 35.5 GB GGUF + 0.9 GB `BF16` `mmproj` on disk (37.2 GB bundle), 25.9 GiB fixed in RAM when streaming PLE.
+   - `GGUF` (4-bit `Q4_K_M`): 36.4 GB on disk (`35.5 GB` weights + `0.9 GB` vision `mmproj`; `37.2 GB` bundle), 25.9 GiB fixed in RAM when streaming PLE.
 2. **PLE n-gram embedding table (~14-39 GB depending on checkpoint layout):**
    - Accessed sparsely per token ID. Streaming from SSD via `--ple-memory 1G` or `2G` keeps hot rows in host RAM while saving GPU/unified memory with zero decode speed penalty.
 3. **Hybrid context state (attention KV + fixed DeltaNet recurrent state):**
