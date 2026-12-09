@@ -781,7 +781,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
            projections[first + count].tile == lead.tile)
       ++count;
     const bool accelerator = lead.tile == FloatTile::NeuralAccelerator;
-    const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 32;
+    const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 48;
     GgufFloatParams params{rows, k, {}, {}, {}};
     std::vector<metal::MetalBuffer> bindings{input};
     uint32_t tiles = 0;

@@ -712,6 +712,7 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
                                                 std::deque<MoeGgufExpertParams> &passes, CommandGraph &gathers,
                                                 const MetalBuffer &grouped) {
   constexpr std::string_view kMerged = "moe_expert_gguf_m";
+  constexpr std::string_view kNvfp4Merged = "nvfp4_moe_m";
   std::vector<ComputeDispatch> dispatches;
   for (ComputeDispatch dispatch : graph.dispatches()) {
     dispatch.indirectThreadgroups = {};
@@ -725,8 +726,9 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
     // experts' chunks (an address table); a pass binds one projection's
     // shared planes, its output, the gate, the slot table and the expert
     // scales, and reaches the same chunks for its projection.
-    require(dispatch.pipelineName.starts_with(kMerged), "a gate/up pass is not the GGUF experts'");
-    const std::string rows = dispatch.pipelineName.substr(kMerged.size(), merged - kMerged.size());
+    const std::string_view prefix = dispatch.pipelineName.starts_with(kNvfp4Merged) ? kNvfp4Merged : kMerged;
+    require(dispatch.pipelineName.starts_with(prefix), "a gate/up pass is not the GGUF experts'");
+    const std::string rows = dispatch.pipelineName.substr(prefix.size(), merged - prefix.size());
     MoeGgufGateUpParams both;
     std::memcpy(&both, dispatch.bytes[0].data, sizeof(both));
     if (both.input_rows) {
@@ -954,7 +956,9 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
-    require(dispatch.pipelineName.starts_with("moe_expert_gguf") == (grid != nullptr) &&
+    const bool isExpertPass =
+        dispatch.pipelineName.starts_with("moe_expert_gguf") || dispatch.pipelineName.starts_with("nvfp4_moe_");
+    require(isExpertPass == (grid != nullptr) &&
                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
                            dispatch.threadgroups.y == plan.maximumTiles())),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
@@ -1437,10 +1441,13 @@ int moe(MetalBackend &backend) {
     for (int f = 0; f < FMT_COUNT; ++f)
       for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
   }
+  const char *onlyFmtEnv = std::getenv("GGUF_MOE_ONLY_FORMAT");
+  const std::string onlyFmt = onlyFmtEnv ? onlyFmtEnv : "";
   for (const std::array<Fmt, 6> &formatSet : models) {
     const Model m = makeModel(backend, shape, formatSet);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     const std::string formats = formatNames(m);
+    if (!onlyFmt.empty() && formats.find(onlyFmt) == std::string::npos) continue;
     const int before = failures;
     Stats stats;
     MoeRun widest;
@@ -2049,18 +2056,21 @@ int main(int argc, const char *argv[]) {
       bufferExtents(backend);
       // The float projections and the router's formats are the same
       // whatever the routing: a biased routing's build runs its MoE alone.
-      const bool floats = !kShape.selectionBias;
+      const char *onlyFmtEnv = std::getenv("GGUF_MOE_ONLY_FORMAT");
+      const bool onlyFiltered = onlyFmtEnv && onlyFmtEnv[0] != '\0';
+      const bool floats = !kShape.selectionBias && !onlyFiltered;
       const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) + nativeRowWeights(backend) +
                                          nativePairs(backend) + floatPairs(backend) + floatSegments(backend, 64) +
                                          floatSegments(backend, 96) + floatOnlyChain(backend)
                                    : 0) +
-                           moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
-                           permutedSlots(backend) +
-                           laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
-                                         {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
-                           laneRowsRoute(backend, "rows of no lane around lanes of 6/2/3/1/4/5/1/7", 60,
-                                         {{2, 6}, {10, 2}, {18, 3}, {21, 1}, {26, 4}, {33, 5}, {40, 1}, {50, 7}}) +
-                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]);
+                           moe(backend) + (onlyFiltered ? 0 : routingLoads(backend)) + (floats ? nativeRouter(backend) : 0) +
+                           (onlyFiltered ? 0 : permutedSlots(backend)) +
+                           (onlyFiltered ? 0 : laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
+                                                             {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}})) +
+                           (onlyFiltered ? 0 : laneRowsRoute(backend, "rows of no lane around lanes of 6/2/3/1/4/5/1/7", 60,
+                                                             {{2, 6}, {10, 2}, {18, 3}, {21, 1}, {26, 4}, {33, 5}, {40, 1}, {50, 7}})) +
+                           (onlyFiltered ? 0 : chunkedSlots(backend)) + (onlyFiltered ? 0 : int8Experts(backend)) +
+                           (onlyFiltered ? 0 : stagedTiles(backend, argv[1]));
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";
         return 1;

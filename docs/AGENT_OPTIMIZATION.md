@@ -39,9 +39,25 @@ Qwen4-35B-A3B splits into three memory components:
 | 64 GB (`FP8`) | `balllvin/Qwen4-35B-FP8` | `nvfp4` | `1G` | `23G` | 8 - 12 | 256K - 512K |
 | 96 GB - 128 GB+ | `balllvin/Qwen4-35B-FP8` | `nvfp4` | `2G` | omit | 12 - 16 | 512K - 1M |
 
-Always pass `--weights original` on quantized releases (`FP8`, `NVFP4`, `GGUF`). Pass `--weights auto` only for unquantized `BF16` weights.
+Always pass `--weights fast` on `NVFP4` for maximum Apple Silicon throughput (`Q8_0` HyperConnection + `AF6_G64` dense/head while keeping on-disk safetensors strictly `W4A16_NVFP4`; use `--weights original` for exact stored layout on `FP8`/`GGUF` or exact verification). Pass `--weights auto` only for unquantized `BF16` weights.
 
 ### Recommended `qwen4-mac` launch command
+
+For `64 GB` Macs running `NVFP4` (`21.35 ms` `B1` / `49.18 ms` `B5` fused step latency, `190.1` greedy / `158.7` coding / `108.8-119.5` open `C=1`, `333.9-343.1` coding / `260.4-268.2` open `C=5` tok/s, `BSD-1.0-Flash` `3.84/4.00` quality):
+
+```bash
+./splash serve \
+  --model local/Qwen4-35B-NVFP4 \
+  --model-dir "$HOME/models/Qwen4-35B-NVFP4" \
+  --draft-model "$HOME/models/Qwen4-35B-NVFP4/dflash2" \
+  --lora-adapter "$HOME/models/Qwen4-35B-NVFP4/adapters/peft" \
+  --offline --host 127.0.0.1 --port 8097 --no-webui \
+  --max-context 262144 --ple-memory 2G \
+  --kv-format nvfp4 --state-format fp32 --cached-states exact \
+  --activations bf16 --weights fast --verify-rows auto \
+  --max-concurrent-requests 5 \
+  --persistent-cache --max-cache-disk 32G
+```
 
 For `64 GB` Macs running `FP8` (keep `--expert-memory 23G` so macOS memory pressure stays `normal` across 12 concurrent lanes; omit `--expert-memory` on `96 GB+` Macs or on `NVFP4`/`GGUF`):
 

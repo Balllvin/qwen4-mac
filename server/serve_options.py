@@ -714,14 +714,15 @@ SERVE_OPTIONS = (
         "--weights",
         "memory",
         dict(
-            choices=("original", "auto"),
+            choices=("original", "auto", "fast"),
             default="original",
             help="how a model's weights load (default: original): original loads "
             "every weight as the model's files store it; auto loads the BF16 "
             "and F16 projections, experts and output head in the form the "
             "engine picks, Q8_0 at about half their memory and of the bytes "
-            "a token reads, as Splash 1.7.3 loaded a checkpoint's; experts "
-            "MXFP8 holds exactly load as MXFP8 under either",
+            "a token reads, as Splash 1.7.3 loaded a checkpoint's; fast loads "
+            "16-bit hyper-connection weights as AF4_G64 and 16-bit heads as AF6_G64; "
+            "experts MXFP8 holds exactly load as MXFP8 under either",
         ),
         engine=EngineArgument("--weights"),
     ),

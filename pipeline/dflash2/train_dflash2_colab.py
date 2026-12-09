@@ -75,7 +75,16 @@ def extract_features_and_topk(args: argparse.Namespace) -> int:
 
     captured: dict[int, np.ndarray] = {}
     hooks = []
+    # Splash (`draftReadsNextMix=true` / `Qwen4ExpTarget.cpp:240`) captures the
+    # mixed single-stream input to layer `lid + 1` (`out[0]`, `[B, T, 2048]`)
+    # from `attn_hyper_connection`, not the post-layer 4-stream mean.
     for lid in TARGET_LAYER_IDS:
+        if lid + 1 >= len(layers):
+            raise RuntimeError(f"Target layer {lid + 1} out of range for model with {len(layers)} layers")
+        ahc = getattr(layers[lid + 1], "attn_hyper_connection", None)
+        if ahc is None:
+            raise RuntimeError(f"Layer {lid + 1} missing attn_hyper_connection module")
+
         def _make_hook(layer_idx: int):
             def _hook(_mod, _inp, out):
                 hs = out[0] if isinstance(out, tuple) else out
@@ -89,7 +98,7 @@ def extract_features_and_topk(args: argparse.Namespace) -> int:
                     mean_h = hs.reshape(b, t, hc, 2048).float().mean(dim=2).to(torch.float16)
                 captured[layer_idx] = mean_h[0].detach().cpu().numpy()
             return _hook
-        hooks.append(layers[lid].register_forward_hook(_make_hook(lid)))
+        hooks.append(ahc.register_forward_hook(_make_hook(lid)))
 
     rows: list[dict[str, Any]] = []
     for p in args.input:

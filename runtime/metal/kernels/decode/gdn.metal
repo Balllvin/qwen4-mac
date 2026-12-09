@@ -42,7 +42,7 @@ constant uint kDecodeSimdgroups = 8;
 
 // The k, v and gates of one value head's rows a lane folds into its state,
 // up to Rows of them: a step's pending rows, or the rows a fold alone folds.
-template <uint HeadDim, uint Rows> struct GdnPendingShared {
+template <uint HeadDim, uint Rows> struct alignas(16) GdnPendingShared {
   bfloat keys[Rows * HeadDim];
   bfloat values[Rows * HeadDim];
   float decay[Rows];
@@ -55,10 +55,10 @@ template <uint HeadDim, uint Rows> struct GdnPendingShared {
 // so GdnDecodeShared<128, 16> fits <= 16 KiB (2 TGs/core) while keeping common
 // accepted lengths (1..5 tokens) 100% in TG memory; longer pending paths fall
 // back to pending_tape for token >= kTapeCacheRows.
-template <uint HeadDim, uint Rows, bool KeepPending> struct GdnPendingStorage {
+template <uint HeadDim, uint Rows, bool KeepPending> struct alignas(16) GdnPendingStorage {
   GdnPendingShared<HeadDim, Rows> storage;
 };
-template <uint HeadDim, uint Rows> struct GdnPendingStorage<HeadDim, Rows, false> {
+template <uint HeadDim, uint Rows> struct alignas(16) GdnPendingStorage<HeadDim, Rows, false> {
   static constexpr constant uint kCacheRows = 5;
   bfloat keys[kCacheRows * HeadDim];
   bfloat values[kCacheRows * HeadDim];
@@ -74,7 +74,7 @@ template <uint HeadDim, uint Rows> struct GdnPendingStorage<HeadDim, Rows, false
 // place; and for Rows <= 8 the pending rows in threadgroup memory (Rows=16
 // folds directly from pending_tape so it stays <= 16 KiB). After scan,
 // gdn_decode_gate reuses `queries` to stage Table16 pairs.
-template <uint HeadDim, uint Rows> struct GdnDecodeShared {
+template <uint HeadDim, uint Rows> struct alignas(16) GdnDecodeShared {
   static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
                 "whole rows a simdgroup, and a lane of the simdgroup a row");
   // The rows each simdgroup holds.
@@ -112,19 +112,22 @@ inline GdnTape gdn_tape(device uchar *tape, ulong offset) {
 }
 
 // Tape row `row`, one value head's k, v and gates of it, to row `token` of
-// threadgroup memory: one simdgroup per row, channels 32g + lane.
+// threadgroup memory: one simdgroup per row, channels 4 * lane + 0..3.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint Rows>
 inline void gdn_load_pending(GdnTape tape, threadgroup GdnPendingShared<HeadDim, Rows> &pending, uint token,
                              uint row, uint value_head, uint lane) {
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
+  static_assert(HeadDim == 128, "four channels per lane");
+  const uint vec_col = lane * 4;
   // The head's k and v columns of a tape row.
-  const uint k_column = value_head / (ValueHeads / KeyHeads) * HeadDim + lane;
-  const uint v_column = KeyWidth + value_head * HeadDim + lane;
-  for (uint g = 0; g < HeadDim / 32; ++g) {
-    pending.keys[token * HeadDim + 32 * g + lane] = tape.kv[row * KvWidth + k_column + 32 * g];
-    pending.values[token * HeadDim + 32 * g + lane] = tape.kv[row * KvWidth + v_column + 32 * g];
-  }
+  const uint k_column = value_head / (ValueHeads / KeyHeads) * HeadDim + vec_col;
+  const uint v_column = KeyWidth + value_head * HeadDim + vec_col;
+  device const bfloat *kv_row = tape.kv + ulong(row) * KvWidth;
+  *reinterpret_cast<threadgroup bfloat4 *>(pending.keys + token * HeadDim + vec_col) =
+      *reinterpret_cast<device const bfloat4 *>(kv_row + k_column);
+  *reinterpret_cast<threadgroup bfloat4 *>(pending.values + token * HeadDim + vec_col) =
+      *reinterpret_cast<device const bfloat4 *>(kv_row + v_column);
   if (lane == 0) {
     pending.decay[token] = tape.decay[row * ValueHeads + value_head];
     pending.beta[token] = tape.beta[row * ValueHeads + value_head];
@@ -175,9 +178,14 @@ inline void gdn_decode_prologue(
   const uint q_channel = key_head * HeadDim + lane;
   const uint k_channel = KeyWidth + q_channel;
   const uint v_channel = 2 * KeyWidth + value_head * HeadDim + lane;
+  const uint vec_col = lane * 4;
+  const uint q_vec_channel = key_head * HeadDim + vec_col;
+  const uint k_vec_channel = KeyWidth + q_vec_channel;
+  const uint v_vec_channel = 2 * KeyWidth + value_head * HeadDim + vec_col;
   // The head's k and v columns of a tape row.
   const uint k_column = key_head * HeadDim + lane;
   const uint v_column = KeyWidth + value_head * HeadDim + lane;
+  const uint pending_count = uint(popcount(pending_path));
 
   // The carried rows are loaded before the rows' passes and go to
   // conv_state_out after them: Apple9 miscompiles a carry loaded and stored
@@ -185,34 +193,30 @@ inline void gdn_decode_prologue(
   // 16-row kernels, an M4 under macOS 26.6), and stored before the passes too
   // the 35B's 8-row chains took 3.3% longer at one lane and the 27B's 1.0% at
   // four (an M5 Pro).
-  bfloat carry_v[Groups], carry_q[Groups], carry_k[Groups];
+  bfloat4 carry_v{}, carry_q{}, carry_k{};
   if (carrier) {
-    for (uint g = 0; g < Groups; ++g) {
-      carry_v[g] = history.at(simd_group, v_channel + 32 * g);
-      carry_q[g] = shared_writer ? history.at(simd_group, q_channel + 32 * g) : bfloat(0.0f);
-      carry_k[g] = shared_writer ? history.at(simd_group, k_channel + 32 * g) : bfloat(0.0f);
+    device const bfloat *hist_row = history.row_of[simd_group];
+    carry_v = *reinterpret_cast<device const bfloat4 *>(hist_row + v_vec_channel);
+    if (shared_writer) {
+      carry_q = *reinterpret_cast<device const bfloat4 *>(hist_row + q_vec_channel);
+      carry_k = *reinterpret_cast<device const bfloat4 *>(hist_row + k_vec_channel);
     }
   }
   for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows>::Passes; ++pass) {
     const uint token = simd_group + pass * kDecodeSimdgroups;
     // Pending row `token` is the pending path's row at that depth.
-    if (token < uint(popcount(pending_path))) {
+    if (token < pending_count) {
       const uint pending_row = splash_path_row(pending_path, token);
       if constexpr (GdnDecodeShared<HeadDim, Rows>::HasPendingShared) {
         gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
             pending_tape, shared.pending.storage, token, pending_row, value_head, lane);
       } else {
         if (token < GdnPendingStorage<HeadDim, Rows, false>::kCacheRows) {
-          constexpr uint KeyWidth = KeyHeads * HeadDim;
-          constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
-          const uint k_col = value_head / (ValueHeads / KeyHeads) * HeadDim + lane;
-          const uint v_col = KeyWidth + value_head * HeadDim + lane;
-          for (uint g = 0; g < HeadDim / 32; ++g) {
-            shared.pending.keys[token * HeadDim + 32 * g + lane] =
-                pending_tape.kv[pending_row * KvWidth + k_col + 32 * g];
-            shared.pending.values[token * HeadDim + 32 * g + lane] =
-                pending_tape.kv[pending_row * KvWidth + v_col + 32 * g];
-          }
+          device const bfloat *kv_row = pending_tape.kv + ulong(pending_row) * KvWidth;
+          *reinterpret_cast<threadgroup bfloat4 *>(shared.pending.keys + token * HeadDim + vec_col) =
+              *reinterpret_cast<device const bfloat4 *>(kv_row + q_vec_channel);
+          *reinterpret_cast<threadgroup bfloat4 *>(shared.pending.values + token * HeadDim + vec_col) =
+              *reinterpret_cast<device const bfloat4 *>(kv_row + KeyWidth + value_head * HeadDim + vec_col);
         }
         if (lane == 0) {
           shared.pending.decay[token] = pending_tape.decay[pending_row * ValueHeads + value_head];
@@ -257,25 +261,27 @@ inline void gdn_decode_prologue(
     }
     const float q_scale = rsqrt(q_sum / HeadDim + kRmsEpsilon);
     const float k_scale = rsqrt(k_sum / HeadDim + kRmsEpsilon);
-    device const bfloat *inputs = packed + computed * PackedWidth;
-    for (uint g = 0; g < Groups; ++g) {
-      const uint dim = 32 * g + lane;
-      const bfloat query = bfloat(float(bfloat(q[g] * q_scale)) * 0.0078125f);
-      const bfloat key = bfloat(float(bfloat(k[g] * k_scale)) * 0.08838834765f);
-      if (writes) {
+    if (writes) {
+      device const bfloat *inputs = packed + computed * PackedWidth;
+      device bfloat *tape_inputs = step_tape.inputs + token * ConvDim;
+      *reinterpret_cast<device bfloat4 *>(tape_inputs + v_vec_channel) =
+          *reinterpret_cast<device const bfloat4 *>(inputs + v_vec_channel);
+      if (shared_writer) {
+        *reinterpret_cast<device bfloat4 *>(tape_inputs + q_vec_channel) =
+            *reinterpret_cast<device const bfloat4 *>(inputs + q_vec_channel);
+        *reinterpret_cast<device bfloat4 *>(tape_inputs + k_vec_channel) =
+            *reinterpret_cast<device const bfloat4 *>(inputs + k_vec_channel);
+      }
+      for (uint g = 0; g < Groups; ++g) {
+        const uint dim = 32 * g + lane;
+        const bfloat query = bfloat(float(bfloat(q[g] * q_scale)) * 0.0078125f);
+        const bfloat key = bfloat(float(bfloat(k[g] * k_scale)) * 0.08838834765f);
         shared.queries[token * HeadDim + dim] = query;
         shared.keys[token * HeadDim + dim] = key;
         shared.values[token * HeadDim + dim] = v[g];
-        step_tape.inputs[token * ConvDim + v_channel + 32 * g] =
-            inputs[v_channel + 32 * g];
         step_tape.kv[token * KvWidth + v_column + 32 * g] = v[g];
-        if (shared_writer) {
-          step_tape.inputs[token * ConvDim + q_channel + 32 * g] =
-              inputs[q_channel + 32 * g];
-          step_tape.inputs[token * ConvDim + k_channel + 32 * g] =
-              inputs[k_channel + 32 * g];
+        if (shared_writer)
           step_tape.kv[token * KvWidth + k_column + 32 * g] = key;
-        }
       }
     }
     if (lane == 0 && writes) {
@@ -288,12 +294,11 @@ inline void gdn_decode_prologue(
     }
   }
   if (carrier) {
-    for (uint g = 0; g < Groups; ++g) {
-      conv_state_out[simd_group * ConvDim + v_channel + 32 * g] = carry_v[g];
-      if (shared_writer) {
-        conv_state_out[simd_group * ConvDim + q_channel + 32 * g] = carry_q[g];
-        conv_state_out[simd_group * ConvDim + k_channel + 32 * g] = carry_k[g];
-      }
+    device bfloat *carry_out = conv_state_out + simd_group * ConvDim;
+    *reinterpret_cast<device bfloat4 *>(carry_out + v_vec_channel) = carry_v;
+    if (shared_writer) {
+      *reinterpret_cast<device bfloat4 *>(carry_out + q_vec_channel) = carry_q;
+      *reinterpret_cast<device bfloat4 *>(carry_out + k_vec_channel) = carry_k;
     }
   }
 }
@@ -303,7 +308,7 @@ inline void gdn_decode_prologue(
 // memory, delta, update operation order: the same arithmetic wherever a
 // lane's rows are folded, a step's pending ones or a fold's alone.
 template <uint HeadDim, uint Rows, uint RowsInFlight>
-inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
+inline void gdn_fold_rows(thread float4 (&state)[RowsInFlight],
                           threadgroup const GdnPendingShared<HeadDim, Rows> &pending,
                           uint rows, thread const uint (&value_dim)[RowsInFlight],
                           uint lane) {
@@ -314,26 +319,23 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
         pending.keys + token * HeadDim + lane * 4));
     float memory[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r) {
-      memory[r] = 0.0f;
-      for (uint i = 0; i < 4; ++i) {
-        state[r][i] *= d;
-        memory[r] += state[r][i] * k[i];
-      }
-      memory[r] = simd_sum(memory[r]);
+      state[r] *= d;
+      float m = state[r].x * k.x;
+      m = fma(state[r].y, k.y, m);
+      m = fma(state[r].z, k.z, m);
+      m = fma(state[r].w, k.w, m);
+      memory[r] = simd_sum(m);
     }
+    threadgroup const bfloat *v_row = pending.values + token * HeadDim;
     for (uint r = 0; r < RowsInFlight; ++r) {
-      const float delta =
-          (float(pending.values[token * HeadDim + value_dim[r]]) -
-           memory[r]) *
-          b;
-      for (uint i = 0; i < 4; ++i)
-        state[r][i] += k[i] * delta;
+      const float delta = (float(v_row[value_dim[r]]) - memory[r]) * b;
+      state[r] = fma(k, delta, state[r]);
     }
   }
 }
 
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint Rows, uint RowsInFlight>
-inline void gdn_fold_tape_rows(thread float (&state)[RowsInFlight][4],
+inline void gdn_fold_tape_rows(thread float4 (&state)[RowsInFlight],
                                GdnTape pending_tape,
                                threadgroup const GdnPendingStorage<HeadDim, Rows, false> &pending_meta,
                                uint pending, uint value_head,
@@ -348,32 +350,24 @@ inline void gdn_fold_tape_rows(thread float (&state)[RowsInFlight][4],
     const float b = float(pending_meta.beta[token]);
     const bool cached = token < CacheRows;
     const uint row = pending_meta.rows[token];
-    float k_val[4];
-    if (cached) {
-      threadgroup const bfloat *key = pending_meta.keys + token * HeadDim + lane * 4;
-      for (uint i = 0; i < 4; ++i) k_val[i] = float(key[i]);
-    } else {
-      const vec<bfloat, 4> k_bf = *reinterpret_cast<device const vec<bfloat, 4> *>(
-          pending_tape.kv + row * KvWidth + k_base);
-      const float4 kf = float4(k_bf);
-      for (uint i = 0; i < 4; ++i) k_val[i] = kf[i];
-    }
+    const float4 k_val = cached
+        ? float4(*reinterpret_cast<threadgroup const bfloat4 *>(pending_meta.keys + token * HeadDim + lane * 4))
+        : float4(*reinterpret_cast<device const vec<bfloat, 4> *>(pending_tape.kv + row * KvWidth + k_base));
     float memory[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r) {
-      memory[r] = 0.0f;
-      for (uint i = 0; i < 4; ++i) {
-        state[r][i] *= d;
-        memory[r] += state[r][i] * k_val[i];
-      }
-      memory[r] = simd_sum(memory[r]);
+      state[r] *= d;
+      float m = state[r].x * k_val.x;
+      m = fma(state[r].y, k_val.y, m);
+      m = fma(state[r].z, k_val.z, m);
+      m = fma(state[r].w, k_val.w, m);
+      memory[r] = simd_sum(m);
     }
     device const bfloat *v_row = pending_tape.kv + row * KvWidth + v_base;
     for (uint r = 0; r < RowsInFlight; ++r) {
       const float v_val = cached ? float(pending_meta.values[token * HeadDim + value_dim[r]])
                                  : float(v_row[value_dim[r]]);
       const float delta = (v_val - memory[r]) * b;
-      for (uint i = 0; i < 4; ++i)
-        state[r][i] += k_val[i] * delta;
+      state[r] = fma(k_val, delta, state[r]);
     }
   }
 }
@@ -392,24 +386,29 @@ inline void gdn_decode_scan(device const State *state_in,
                             uint pending, uint rows, uint value_head,
                             uint lane, uint simd_group) {
   constexpr uint Batches = HeadDim / kDecodeSimdgroups;
+  constexpr ulong RowStride = ulong(kDecodeSimdgroups) * HeadDim;
+  constexpr ulong BatchStride = ulong(RowsInFlight) * RowStride;
   static_assert(Batches % RowsInFlight == 0, "rows in flight tile the head");
-  const auto base = [&](uint batch, uint r) {
-    const uint value_dim = (batch + r) * kDecodeSimdgroups + simd_group;
-    return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
-  };
+  const ulong head_lane_base = (ulong(value_head) * HeadDim + simd_group) * HeadDim + lane * 4;
+  device const State *in_row = state_in + head_lane_base;
+  device State *out_row = state_out + head_lane_base;
   threadgroup const float *transformed =
       reinterpret_cast<threadgroup const float *>(shared.queries);
   const bool tape_fallback = !GdnDecodeShared<HeadDim, Rows>::HasPendingShared &&
                              pending > GdnPendingStorage<HeadDim, Rows, false>::kCacheRows;
-  float state[RowsInFlight][4];
-  for (uint r = 0; r < RowsInFlight; ++r) {
-    const float4 s4 = float4(*reinterpret_cast<device const vec<State, 4> *>(state_in + base(0, r)));
-    for (uint i = 0; i < 4; ++i) state[r][i] = s4[i];
-  }
+  constexpr uint KeyWidth = KeyHeads * HeadDim;
+  constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
+  const uint k_base = value_head / (ValueHeads / KeyHeads) * HeadDim + lane * 4;
+  const uint v_base = KeyWidth + value_head * HeadDim;
+  const uint tree_row = lane % Rows;
+  const bool tree_lane = lane < Rows;
+  float4 state[RowsInFlight];
+  for (uint r = 0; r < RowsInFlight; ++r)
+    state[r] = float4(*reinterpret_cast<device const vec<State, 4> *>(in_row + r * RowStride));
+  uint value_dim[RowsInFlight];
+  for (uint r = 0; r < RowsInFlight; ++r)
+    value_dim[r] = r * kDecodeSimdgroups + simd_group;
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
-    uint value_dim[RowsInFlight];
-    for (uint r = 0; r < RowsInFlight; ++r)
-      value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
     if constexpr (GdnDecodeShared<HeadDim, Rows>::HasPendingShared) {
       gdn_fold_rows<HeadDim, Rows, RowsInFlight>(state, shared.pending.storage, pending, value_dim, lane);
     } else if (pending) {
@@ -422,114 +421,110 @@ inline void gdn_decode_scan(device const State *state_in,
             shared.pending.keys + token * HeadDim + lane * 4));
         float memory[RowsInFlight];
         for (uint r = 0; r < RowsInFlight; ++r) {
-          memory[r] = 0.0f;
-          for (uint i = 0; i < 4; ++i) {
-            state[r][i] *= d;
-            memory[r] += state[r][i] * k[i];
-          }
-          memory[r] = simd_sum(memory[r]);
+          state[r] *= d;
+          float m = state[r].x * k.x;
+          m = fma(state[r].y, k.y, m);
+          m = fma(state[r].z, k.z, m);
+          m = fma(state[r].w, k.w, m);
+          memory[r] = simd_sum(m);
         }
+        threadgroup const bfloat *v_row = shared.pending.values + token * HeadDim;
         for (uint r = 0; r < RowsInFlight; ++r) {
-          const float delta = (float(shared.pending.values[token * HeadDim + value_dim[r]]) - memory[r]) * b;
-          for (uint i = 0; i < 4; ++i)
-            state[r][i] += k[i] * delta;
+          const float delta = (float(v_row[value_dim[r]]) - memory[r]) * b;
+          state[r] = fma(k, delta, state[r]);
         }
       }
       if (tape_fallback) {
-        constexpr uint KeyWidth = KeyHeads * HeadDim;
-        constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
-        const uint k_base = value_head / (ValueHeads / KeyHeads) * HeadDim + lane * 4;
-        const uint v_base = KeyWidth + value_head * HeadDim;
         for (uint token = CacheRows; token < pending; ++token) {
           const uint row = shared.pending.rows[token];
           const float d = shared.pending.decay[token];
           const float b = float(shared.pending.beta[token]);
-          const vec<bfloat, 4> k_bf = *reinterpret_cast<device const vec<bfloat, 4> *>(
-              pending_tape.kv + row * KvWidth + k_base);
-          const float4 k_val = float4(k_bf);
+          const float4 k_val = float4(*reinterpret_cast<device const vec<bfloat, 4> *>(
+              pending_tape.kv + row * KvWidth + k_base));
           float memory[RowsInFlight];
           for (uint r = 0; r < RowsInFlight; ++r) {
-            memory[r] = 0.0f;
-            for (uint i = 0; i < 4; ++i) {
-              state[r][i] *= d;
-              memory[r] += state[r][i] * k_val[i];
-            }
-            memory[r] = simd_sum(memory[r]);
+            state[r] *= d;
+            float m = state[r].x * k_val.x;
+            m = fma(state[r].y, k_val.y, m);
+            m = fma(state[r].z, k_val.z, m);
+            m = fma(state[r].w, k_val.w, m);
+            memory[r] = simd_sum(m);
           }
           device const bfloat *v_row = pending_tape.kv + row * KvWidth + v_base;
           for (uint r = 0; r < RowsInFlight; ++r) {
             const float delta = (float(v_row[value_dim[r]]) - memory[r]) * b;
-            for (uint i = 0; i < 4; ++i)
-              state[r][i] += k_val[i] * delta;
+            state[r] = fma(k_val, delta, state[r]);
           }
         }
       }
     }
-    float upcoming[RowsInFlight][4] = {};
+    float4 upcoming[RowsInFlight] = {};
     if (batch + RowsInFlight < Batches) {
-      for (uint r = 0; r < RowsInFlight; ++r) {
-        const float4 u4 = float4(*reinterpret_cast<device const vec<State, 4> *>(
-            state_in + base(batch + RowsInFlight, r)));
-        for (uint i = 0; i < 4; ++i) upcoming[r][i] = u4[i];
-      }
+      for (uint r = 0; r < RowsInFlight; ++r)
+        upcoming[r] = float4(*reinterpret_cast<device const vec<State, 4> *>(
+            in_row + BatchStride + r * RowStride));
     }
     for (uint r = 0; r < RowsInFlight; ++r)
-      *reinterpret_cast<device vec<State, 4> *>(state_out + base(batch, r)) =
-          vec<State, 4>(float4(state[r][0], state[r][1], state[r][2], state[r][3]));
+      *reinterpret_cast<device vec<State, 4> *>(out_row + r * RowStride) = vec<State, 4>(state[r]);
     float lane_values[RowsInFlight];
     if constexpr (Tree)
       for (uint r = 0; r < RowsInFlight; ++r)
-        lane_values[r] = float(shared.values[(lane % Rows) * HeadDim + value_dim[r]]);
+        lane_values[r] = float(shared.values[tree_row * HeadDim + value_dim[r]]);
     for (uint token = 0; token < Rows; ++token) {
       if (token == rows)
         break;
       float result[RowsInFlight];
       if constexpr (Tree) {
         const float4 q = *reinterpret_cast<threadgroup const float4 *>(transformed + token * HeadDim + lane * 4);
-        const uint row = lane % Rows;
-        const bool on_path = lane < Rows && (shared.paths[token] >> row & 1);
-        const float coefficient = shared.coefficients[token * Rows + row];
+        const bool on_path = tree_lane && ((shared.paths[token] >> tree_row) & 1);
+        const float coefficient = shared.coefficients[token * Rows + tree_row];
         for (uint r = 0; r < RowsInFlight; ++r) {
-          result[r] = on_path ? coefficient * lane_values[r] : 0.0f;
-          for (uint i = 0; i < 4; ++i)
-            result[r] += state[r][i] * q[i];
-          result[r] = simd_sum(result[r]);
+          float res = on_path ? coefficient * lane_values[r] : 0.0f;
+          res = fma(state[r].x, q.x, res);
+          res = fma(state[r].y, q.y, res);
+          res = fma(state[r].z, q.z, res);
+          res = fma(state[r].w, q.w, res);
+          result[r] = simd_sum(res);
         }
       } else {
         const float d = shared.decay[token];
         const float b = float(shared.beta[token]);
         const float4 k = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
             shared.keys + token * HeadDim + lane * 4));
-        const float4 q = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
-            shared.queries + token * HeadDim + lane * 4));
         float memory[RowsInFlight];
         for (uint r = 0; r < RowsInFlight; ++r) {
-          memory[r] = 0.0f;
-          for (uint i = 0; i < 4; ++i) {
-            state[r][i] *= d;
-            memory[r] += state[r][i] * k[i];
-          }
-          memory[r] = simd_sum(memory[r]);
+          state[r] *= d;
+          float m = state[r].x * k.x;
+          m = fma(state[r].y, k.y, m);
+          m = fma(state[r].z, k.z, m);
+          m = fma(state[r].w, k.w, m);
+          memory[r] = simd_sum(m);
         }
+        const float4 q = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
+            shared.queries + token * HeadDim + lane * 4));
+        threadgroup const bfloat *v_row = shared.values + token * HeadDim;
         for (uint r = 0; r < RowsInFlight; ++r) {
-          const float delta =
-              (float(shared.values[token * HeadDim + value_dim[r]]) - memory[r]) * b;
-          result[r] = 0.0f;
-          for (uint i = 0; i < 4; ++i) {
-            state[r][i] += k[i] * delta;
-            result[r] += state[r][i] * q[i];
-          }
-          result[r] = simd_sum(result[r]);
+          const float delta = (float(v_row[value_dim[r]]) - memory[r]) * b;
+          state[r] = fma(k, delta, state[r]);
+          float res = state[r].x * q.x;
+          res = fma(state[r].y, q.y, res);
+          res = fma(state[r].z, q.z, res);
+          res = fma(state[r].w, q.w, res);
+          result[r] = simd_sum(res);
         }
       }
       if (lane == 0) {
+        threadgroup bfloat *out_values = shared.values + token * HeadDim;
         for (uint r = 0; r < RowsInFlight; ++r)
-          shared.values[token * HeadDim + value_dim[r]] = bfloat(result[r]);
+          out_values[value_dim[r]] = bfloat(result[r]);
       }
     }
-    for (uint r = 0; r < RowsInFlight; ++r)
-      for (uint i = 0; i < 4; ++i)
-        state[r][i] = upcoming[r][i];
+    in_row += BatchStride;
+    out_row += BatchStride;
+    for (uint r = 0; r < RowsInFlight; ++r) {
+      state[r] = upcoming[r];
+      value_dim[r] += RowsInFlight * kDecodeSimdgroups;
+    }
   }
 }
 
@@ -555,29 +550,28 @@ template <uint HeadDim, uint Rows>
 inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint rows, uint lane,
                                  uint simd_group) {
   constexpr uint Passes = GdnDecodeShared<HeadDim, Rows>::Passes;
-  float z[Passes][4], coefficient[Passes];
+  float4 z[Passes];
+  float coefficient[Passes];
   for (uint pass = 0; pass < Passes; ++pass) {
     const uint token = simd_group + pass * kDecodeSimdgroups;
     coefficient[pass] = 0.0f;
     if (token >= rows)
       continue;
     const uint path = shared.paths[token];
-    const float4 q = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
+    z[pass] = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
         shared.queries + token * HeadDim + lane * 4));
-    for (uint i = 0; i < 4; ++i)
-      z[pass][i] = q[i];
     for (uint up = path; up;) {
       const uint row = 31 - clz(up);
       up &= ~(1u << row);
       const float4 k = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
           shared.keys + row * HeadDim + lane * 4));
-      float product = 0.0f;
-      for (uint i = 0; i < 4; ++i)
-        product += k[i] * z[pass][i];
+      float product = k.x * z[pass].x;
+      product = fma(k.y, z[pass].y, product);
+      product = fma(k.z, z[pass].z, product);
+      product = fma(k.w, z[pass].w, product);
       const float c = float(shared.beta[row]) * simd_sum(product);
       const float d = shared.decay[row];
-      for (uint i = 0; i < 4; ++i)
-        z[pass][i] = d * (z[pass][i] - c * k[i]);
+      z[pass] = d * (z[pass] - c * k);
       if (lane == row)
         coefficient[pass] = c;
     }
@@ -590,8 +584,7 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
     const uint token = simd_group + pass * kDecodeSimdgroups;
     if (token >= rows)
       continue;
-    *reinterpret_cast<threadgroup float4 *>(transformed + token * HeadDim + lane * 4) =
-        float4(z[pass][0], z[pass][1], z[pass][2], z[pass][3]);
+    *reinterpret_cast<threadgroup float4 *>(transformed + token * HeadDim + lane * 4) = z[pass];
     if (lane < Rows)
       shared.coefficients[token * Rows + lane] = coefficient[pass];
   }
@@ -612,15 +605,13 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
 inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                             device const bfloat *packed,
                             device const W *norm_weight, device bfloat *hidden,
-                            bool tiled, bool sigmoid_gate, uint value_head, uint lane,
+                            uint output_head, bool sigmoid_gate, uint value_head, uint lane,
                             uint token, bool write_table) {
 #pragma clang fp reassociate(off)
   constexpr uint Groups = HeadDim / 32;
   constexpr uint ZOffset = ConvDim;
   const ulong row = ulong(token) * ValueHeads;
-  const ulong hidden_base =
-      (row + gdn_output_head<KeyHeads, ValueHeads>(value_head, tiled)) *
-      HeadDim;
+  const ulong hidden_base = (row + output_head) * HeadDim;
   bfloat gate[Groups];
   W weight[Groups];
   float value[Groups];
@@ -661,66 +652,69 @@ inline void gdn_decode_batch_phase(
     threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
     device bfloat *table, device float *sums) {
   constexpr uint ValueWidth = ValueHeads * HeadDim;
-  uint batch = group.y;
+  const uint batch = group.y;
   device const uchar *current = lane_address<const uchar>(state_tables, batch);
   device uchar *next = lane_address<uchar>(state_tables, params.lanes + batch);
   // The lane's block of the step's rows.
   const uint first_row = lane_rows[batch].first;
   const uint rows = lane_rows[batch].rows;
   packed += ulong(first_row) * PackedWidth;
-  tree += first_row;
-  device const bfloat *conv_state_in =
-      reinterpret_cast<device const bfloat *>(
-          current + ulong(params.layer) * params.conv_layer_bytes);
-  device bfloat *conv_state_out = reinterpret_cast<device bfloat *>(
-      next + ulong(params.layer) * params.conv_layer_bytes);
-  device const State *state_in = reinterpret_cast<device const State *>(
-      current + params.convolution_state_bytes +
-      ulong(params.layer) * params.recurrent_layer_bytes);
-  device State *state_out = reinterpret_cast<device State *>(
-      next + params.convolution_state_bytes +
-      ulong(params.layer) * params.recurrent_layer_bytes);
 
   const uint pending_path = params.pending_path[batch];
   const uint pending = popcount(pending_path);
   const GdnTape pending_tape =
       gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.pending_tape[batch]);
-  const GdnTape step_tape =
-      gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.step_tape[batch]);
-  const GdnConvHistory history =
-      gdn_conv_history(conv_state_in, pending_tape.inputs, ConvDim, ConvDim, pending, pending_path);
-
-  device bfloat *lane_hidden = gdn_hidden + ulong(first_row) * ValueWidth;
-  gdn_decode_prologue<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows>(
-      packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree,
-      rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
+  {
+    device const bfloat *conv_state_in =
+        reinterpret_cast<device const bfloat *>(
+            current + ulong(params.layer) * params.conv_layer_bytes);
+    device bfloat *conv_state_out = reinterpret_cast<device bfloat *>(
+        next + ulong(params.layer) * params.conv_layer_bytes);
+    const GdnTape step_tape =
+        gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.step_tape[batch]);
+    const GdnConvHistory history =
+        gdn_conv_history(conv_state_in, pending_tape.inputs, ConvDim, ConvDim, pending, pending_path);
+    gdn_decode_prologue<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows>(
+        packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree + first_row,
+        rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (gdn_decode_chain(shared, rows, lane)) {
-    gdn_decode_scan<KeyHeads, ValueHeads, HeadDim, Rows, RowsInFlight, false, State>(
-        state_in, state_out, pending_tape, shared, pending, rows, group.x, lane, simd_group);
-  } else {
-    gdn_decode_transform<HeadDim, Rows>(shared, rows, lane, simd_group);
-    gdn_decode_scan<KeyHeads, ValueHeads, HeadDim, Rows, RowsInFlight, true, State>(
-        state_in, state_out, pending_tape, shared, pending, rows, group.x, lane, simd_group);
+  {
+    device const State *state_in = reinterpret_cast<device const State *>(
+        current + params.convolution_state_bytes +
+        ulong(params.layer) * params.recurrent_layer_bytes);
+    device State *state_out = reinterpret_cast<device State *>(
+        next + params.convolution_state_bytes +
+        ulong(params.layer) * params.recurrent_layer_bytes);
+    if (gdn_decode_chain(shared, rows, lane)) {
+      gdn_decode_scan<KeyHeads, ValueHeads, HeadDim, Rows, RowsInFlight, false, State>(
+          state_in, state_out, pending_tape, shared, pending, rows, group.x, lane, simd_group);
+    } else {
+      gdn_decode_transform<HeadDim, Rows>(shared, rows, lane, simd_group);
+      gdn_decode_scan<KeyHeads, ValueHeads, HeadDim, Rows, RowsInFlight, true, State>(
+          state_in, state_out, pending_tape, shared, pending, rows, group.x, lane, simd_group);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // The gate and the table need no barrier past here: a simdgroup's rows
   // past the block's are done.
+  device bfloat *lane_hidden = gdn_hidden + ulong(first_row) * ValueWidth;
   const bool tiled = (params.flags & GDN_TILED_HEADS) != 0;
+  const bool sigmoid_gate = (params.flags & GDN_SIGMOID_GATE) != 0;
+  const uint head = gdn_output_head<KeyHeads, ValueHeads>(group.x, tiled);
   for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows>::Passes; ++pass) {
     const uint token = simd_group + pass * kDecodeSimdgroups;
     if (token >= rows)
       return;
     gdn_decode_gate<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows>(
-        shared, packed, gdn_norm_weight, lane_hidden, tiled,
-        (params.flags & GDN_SIGMOID_GATE) != 0, group.x, lane, token, table != nullptr);
+        shared, packed, gdn_norm_weight, lane_hidden, head,
+        sigmoid_gate, group.x, lane, token, table != nullptr);
     if (table) {
       // Each group owns this head for the block's rows; each simdgroup
       // writes the table of the row it just gated, in the table tile that
       // holds the row (blocks may share a tile, each writing its own rows of
       // it).
       simdgroup_barrier(mem_flags::mem_threadgroup);
-      const uint head = gdn_output_head<KeyHeads, ValueHeads>(group.x, tiled);
       const uint row = first_row + token;
       const uint tile = row / gguf_sg::kRows;
       for (uint g = 0; g < HeadDim / 64; ++g) {
@@ -799,20 +793,21 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   };
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
-    float values[RowsInFlight][4];
+    float4 values[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r) {
       value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
-      const float4 s4 = float4(*reinterpret_cast<device const vec<State, 4> *>(state_in + base(value_dim[r])));
-      for (uint i = 0; i < 4; ++i) values[r][i] = s4[i];
+      values[r] = float4(*reinterpret_cast<device const vec<State, 4> *>(state_in + base(value_dim[r])));
     }
     gdn_fold_rows<HeadDim, SPLASH_TARGET_VERIFY_ROWS, RowsInFlight>(values, pending, rows, value_dim, lane);
     for (uint r = 0; r < RowsInFlight; ++r)
       if (Exact)
         *reinterpret_cast<device vec<State, 4> *>(reinterpret_cast<device State *>(codes) + base(value_dim[r])) =
-            vec<State, 4>(float4(values[r][0], values[r][1], values[r][2], values[r][3]));
-      else
-        state_code_quad<State>(values[r], codes + base(value_dim[r]),
+            vec<State, 4>(values[r]);
+      else {
+        float quad[4] = {values[r].x, values[r].y, values[r].z, values[r].w};
+        state_code_quad<State>(quad, codes + base(value_dim[r]),
                                scales + base(value_dim[r]) / SPLASH_STATE_CODEC_BLOCK, lane);
+      }
   }
 }
 

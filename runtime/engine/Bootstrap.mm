@@ -584,8 +584,11 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   // cache, cached states and activations.
   const DeviceCapabilities &device = resources->backend().capabilities();
   logLine("Runtime precision on GPU family ", device.appleGpuFamily, " with ", device.gpuCoreCount, " cores: weights ",
-          config.resources.weights == model::gguf::Float16Weights::Q8_0 ? "auto, 16-bit projections as Q8_0"
-                                                                        : "original, as their files store them",
+          config.resources.weights == model::gguf::Float16Weights::Q8_0
+              ? "auto, 16-bit projections as Q8_0"
+              : config.resources.weights == model::gguf::Float16Weights::Fast
+                    ? "fast, 16-bit projections as Q8_0/AF6_G64"
+                    : "original, as their files store them",
           " (--weights), KV cache ", kv::formatName(resources->cacheIdentity().kvLayout.format),
           " (--kv-format), cached states ",
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",

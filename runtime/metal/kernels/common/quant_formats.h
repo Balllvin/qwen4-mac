@@ -38,7 +38,46 @@ using namespace metal;
 //   QuantFloat16   values(Chunk) -> uint4, pair p in component p with e0 at
 //                  bits 0..15 and e1 at 16..31, each of the format's 16-bit
 //                  Value type (bfloat or half); value = s * the Value
-enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantNvfp4, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+
+// Precomputed E2M1 pair table in constant memory (1 KiB, zero TG SRAM, zero barriers): entry b = kFP4Values[b & 15, b >> 4].
+constant half2 kNvfp4PairTable[256] = {
+    half2(0.0h, 0.0h),   half2(1.0h, 0.0h),   half2(2.0h, 0.0h),   half2(3.0h, 0.0h),   half2(4.0h, 0.0h),   half2(6.0h, 0.0h),   half2(8.0h, 0.0h),   half2(12.0h, 0.0h),
+    half2(0.0h, 0.0h),   half2(-1.0h, 0.0h),  half2(-2.0h, 0.0h),  half2(-3.0h, 0.0h),  half2(-4.0h, 0.0h),  half2(-6.0h, 0.0h),  half2(-8.0h, 0.0h),  half2(-12.0h, 0.0h),
+    half2(0.0h, 1.0h),   half2(1.0h, 1.0h),   half2(2.0h, 1.0h),   half2(3.0h, 1.0h),   half2(4.0h, 1.0h),   half2(6.0h, 1.0h),   half2(8.0h, 1.0h),   half2(12.0h, 1.0h),
+    half2(0.0h, 1.0h),   half2(-1.0h, 1.0h),  half2(-2.0h, 1.0h),  half2(-3.0h, 1.0h),  half2(-4.0h, 1.0h),  half2(-6.0h, 1.0h),  half2(-8.0h, 1.0h),  half2(-12.0h, 1.0h),
+    half2(0.0h, 2.0h),   half2(1.0h, 2.0h),   half2(2.0h, 2.0h),   half2(3.0h, 2.0h),   half2(4.0h, 2.0h),   half2(6.0h, 2.0h),   half2(8.0h, 2.0h),   half2(12.0h, 2.0h),
+    half2(0.0h, 2.0h),   half2(-1.0h, 2.0h),  half2(-2.0h, 2.0h),  half2(-3.0h, 2.0h),  half2(-4.0h, 2.0h),  half2(-6.0h, 2.0h),  half2(-8.0h, 2.0h),  half2(-12.0h, 2.0h),
+    half2(0.0h, 3.0h),   half2(1.0h, 3.0h),   half2(2.0h, 3.0h),   half2(3.0h, 3.0h),   half2(4.0h, 3.0h),   half2(6.0h, 3.0h),   half2(8.0h, 3.0h),   half2(12.0h, 3.0h),
+    half2(0.0h, 3.0h),   half2(-1.0h, 3.0h),  half2(-2.0h, 3.0h),  half2(-3.0h, 3.0h),  half2(-4.0h, 3.0h),  half2(-6.0h, 3.0h),  half2(-8.0h, 3.0h),  half2(-12.0h, 3.0h),
+    half2(0.0h, 4.0h),   half2(1.0h, 4.0h),   half2(2.0h, 4.0h),   half2(3.0h, 4.0h),   half2(4.0h, 4.0h),   half2(6.0h, 4.0h),   half2(8.0h, 4.0h),   half2(12.0h, 4.0h),
+    half2(0.0h, 4.0h),   half2(-1.0h, 4.0h),  half2(-2.0h, 4.0h),  half2(-3.0h, 4.0h),  half2(-4.0h, 4.0h),  half2(-6.0h, 4.0h),  half2(-8.0h, 4.0h),  half2(-12.0h, 4.0h),
+    half2(0.0h, 6.0h),   half2(1.0h, 6.0h),   half2(2.0h, 6.0h),   half2(3.0h, 6.0h),   half2(4.0h, 6.0h),   half2(6.0h, 6.0h),   half2(8.0h, 6.0h),   half2(12.0h, 6.0h),
+    half2(0.0h, 6.0h),   half2(-1.0h, 6.0h),  half2(-2.0h, 6.0h),  half2(-3.0h, 6.0h),  half2(-4.0h, 6.0h),  half2(-6.0h, 6.0h),  half2(-8.0h, 6.0h),  half2(-12.0h, 6.0h),
+    half2(0.0h, 8.0h),   half2(1.0h, 8.0h),   half2(2.0h, 8.0h),   half2(3.0h, 8.0h),   half2(4.0h, 8.0h),   half2(6.0h, 8.0h),   half2(8.0h, 8.0h),   half2(12.0h, 8.0h),
+    half2(0.0h, 8.0h),   half2(-1.0h, 8.0h),  half2(-2.0h, 8.0h),  half2(-3.0h, 8.0h),  half2(-4.0h, 8.0h),  half2(-6.0h, 8.0h),  half2(-8.0h, 8.0h),  half2(-12.0h, 8.0h),
+    half2(0.0h, 12.0h),  half2(1.0h, 12.0h),  half2(2.0h, 12.0h),  half2(3.0h, 12.0h),  half2(4.0h, 12.0h),  half2(6.0h, 12.0h),  half2(8.0h, 12.0h),  half2(12.0h, 12.0h),
+    half2(0.0h, 12.0h),  half2(-1.0h, 12.0h), half2(-2.0h, 12.0h), half2(-3.0h, 12.0h), half2(-4.0h, 12.0h), half2(-6.0h, 12.0h), half2(-8.0h, 12.0h), half2(-12.0h, 12.0h),
+    half2(0.0h, 0.0h),   half2(1.0h, 0.0h),   half2(2.0h, 0.0h),   half2(3.0h, 0.0h),   half2(4.0h, 0.0h),   half2(6.0h, 0.0h),   half2(8.0h, 0.0h),   half2(12.0h, 0.0h),
+    half2(0.0h, 0.0h),   half2(-1.0h, 0.0h),  half2(-2.0h, 0.0h),  half2(-3.0h, 0.0h),  half2(-4.0h, 0.0h),  half2(-6.0h, 0.0h),  half2(-8.0h, 0.0h),  half2(-12.0h, 0.0h),
+    half2(0.0h, -1.0h),  half2(1.0h, -1.0h),  half2(2.0h, -1.0h),  half2(3.0h, -1.0h),  half2(4.0h, -1.0h),  half2(6.0h, -1.0h),  half2(8.0h, -1.0h),  half2(12.0h, -1.0h),
+    half2(0.0h, -1.0h),  half2(-1.0h, -1.0h), half2(-2.0h, -1.0h), half2(-3.0h, -1.0h), half2(-4.0h, -1.0h), half2(-6.0h, -1.0h), half2(-8.0h, -1.0h), half2(-12.0h, -1.0h),
+    half2(0.0h, -2.0h),  half2(1.0h, -2.0h),  half2(2.0h, -2.0h),  half2(3.0h, -2.0h),  half2(4.0h, -2.0h),  half2(6.0h, -2.0h),  half2(8.0h, -2.0h),  half2(12.0h, -2.0h),
+    half2(0.0h, -2.0h),  half2(-1.0h, -2.0h), half2(-2.0h, -2.0h), half2(-3.0h, -2.0h), half2(-4.0h, -2.0h), half2(-6.0h, -2.0h), half2(-8.0h, -2.0h), half2(-12.0h, -2.0h),
+    half2(0.0h, -3.0h),  half2(1.0h, -3.0h),  half2(2.0h, -3.0h),  half2(3.0h, -3.0h),  half2(4.0h, -3.0h),  half2(6.0h, -3.0h),  half2(8.0h, -3.0h),  half2(12.0h, -3.0h),
+    half2(0.0h, -3.0h),  half2(-1.0h, -3.0h), half2(-2.0h, -3.0h), half2(-3.0h, -3.0h), half2(-4.0h, -3.0h), half2(-6.0h, -3.0h), half2(-8.0h, -3.0h), half2(-12.0h, -3.0h),
+    half2(0.0h, -4.0h),  half2(1.0h, -4.0h),  half2(2.0h, -4.0h),  half2(3.0h, -4.0h),  half2(4.0h, -4.0h),  half2(6.0h, -4.0h),  half2(8.0h, -4.0h),  half2(12.0h, -4.0h),
+    half2(0.0h, -4.0h),  half2(-1.0h, -4.0h), half2(-2.0h, -4.0h), half2(-3.0h, -4.0h), half2(-4.0h, -4.0h), half2(-6.0h, -4.0h), half2(-8.0h, -4.0h), half2(-12.0h, -4.0h),
+    half2(0.0h, -6.0h),  half2(1.0h, -6.0h),  half2(2.0h, -6.0h),  half2(3.0h, -6.0h),  half2(4.0h, -6.0h),  half2(6.0h, -6.0h),  half2(8.0h, -6.0h),  half2(12.0h, -6.0h),
+    half2(0.0h, -6.0h),  half2(-1.0h, -6.0h), half2(-2.0h, -6.0h), half2(-3.0h, -6.0h), half2(-4.0h, -6.0h), half2(-6.0h, -6.0h), half2(-8.0h, -6.0h), half2(-12.0h, -6.0h),
+    half2(0.0h, -8.0h),  half2(1.0h, -8.0h),  half2(2.0h, -8.0h),  half2(3.0h, -8.0h),  half2(4.0h, -8.0h),  half2(6.0h, -8.0h),  half2(8.0h, -8.0h),  half2(12.0h, -8.0h),
+    half2(0.0h, -8.0h),  half2(-1.0h, -8.0h), half2(-2.0h, -8.0h), half2(-3.0h, -8.0h), half2(-4.0h, -8.0h), half2(-6.0h, -8.0h), half2(-8.0h, -8.0h), half2(-12.0h, -8.0h),
+    half2(0.0h, -12.0h), half2(1.0h, -12.0h), half2(2.0h, -12.0h), half2(3.0h, -12.0h), half2(4.0h, -12.0h), half2(6.0h, -12.0h), half2(8.0h, -12.0h), half2(12.0h, -12.0h),
+    half2(0.0h, -12.0h), half2(-1.0h, -12.0h),half2(-2.0h, -12.0h),half2(-3.0h, -12.0h),half2(-4.0h, -12.0h),half2(-6.0h, -12.0h),half2(-8.0h, -12.0h),half2(-12.0h, -12.0h)
+};
+inline half4 quant_nvfp4_word(uint word) {
+  return half4(kNvfp4PairTable[word & 0xFFu], kNvfp4PairTable[(word >> 8) & 0xFFu]);
+}
 
 // The E4M3 bytes at bits 0..7 and 16..23 of `pair` (sign, four exponent bits of bias 7, three mantissa bits) as
 // halves 2^-8 times their values, exactly: the byte's seven magnitude bits placed so that its exponent field is
@@ -476,7 +515,7 @@ struct FmtMXFP4 {
 // of group j), then the tensor's FP32 scale g. value = g * e4m3 * E2M1 = kFP4Values (twice E2M1) * (g / 2 * e4m3),
 // whose scale is (128 g) * quant_e4m3, rounded once to float.
 struct FmtNVFP4 {
-  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantCodebook, 0, 16, false);
+  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantNvfp4, 0, 16, false);
   struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { packed_uint4 sc; float g; }; typedef float Scale;
   static half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
@@ -492,7 +531,7 @@ struct FmtNVFP4 {
 // NVFP4_64: NVFP4's codes and value in 64-element blocks (a row that is not whole 256-element ones); meta the 4
 // E4M3 scales of the unit's 16-groups (bytes 2j, 2j + 1 of group j), then g.
 struct FmtNVFP464 {
-  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantCodebook, 0, 16, false);
+  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantNvfp4, 0, 16, false);
   struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { uint sc; float g; }; typedef float Scale;
   static half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }

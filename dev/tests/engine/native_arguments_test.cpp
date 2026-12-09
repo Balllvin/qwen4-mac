@@ -315,7 +315,7 @@ void testRefusals() {
   for (const char *value : {"on", "off", "BF16", ""})
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
-    refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
+    refuses({"auto", "auto", "--weights", value}, "--weights requires original, auto, or fast");
   for (const char *requests : {"0", "17", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
             "--max-concurrent-requests requires an integer in [1, 16]");

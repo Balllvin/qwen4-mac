@@ -432,6 +432,15 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const ops::PreparedInput afterHead = target.add(
       graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
       vocabularyProjection, headPlan);
+  if (graph.preparesAlternates() && subset_ != ops::DraftVocabulary{}) {
+    const ops::Projection &alternateHead =
+        step.vocabulary == ops::DraftVocabulary{} ? subsetHead_ : head_;
+    const ops::LinearPlan alternatePlan = target.plan(alternateHead, rows);
+    target.add(graph,
+               {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch,
+                .prepared = alternatePlan.input() == headPlan.input() ? finalHidden : ops::PreparedInput{}},
+               alternateHead, alternatePlan);
+  }
   // The logits are left as the head writes them: the selector reads only its
   // tokens' columns of a padded head's rows (the constructor holds such a
   // head to its whole vocabulary: a view of the head holds whole tiles of its

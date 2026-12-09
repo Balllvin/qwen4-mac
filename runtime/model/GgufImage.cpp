@@ -960,7 +960,10 @@ uint64_t loadedBytes(const Image &image) { return image.streamedRows ? 0 : image
 WeightForm weightForm(uint32_t type, WeightReader reader, Float16Weights weights, bool exactMxfp8,
                       bool exactBfloat16) noexcept {
   if (reader == WeightReader::Planes && float16Type(type))
-    return exactMxfp8 ? WeightForm::Mxfp8 : weights == Float16Weights::Q8_0 ? WeightForm::Q8_0 : WeightForm::Stored;
+    return exactMxfp8                       ? WeightForm::Mxfp8
+         : weights == Float16Weights::Q8_0  ? WeightForm::Q8_0
+         : weights == Float16Weights::Fast  ? WeightForm::Fast
+                                            : WeightForm::Stored;
   if (reader == WeightReader::FloatKernel && floatType(type) && exactBfloat16) return WeightForm::Bfloat16;
   return WeightForm::Stored;
 }
@@ -972,9 +975,23 @@ TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, cons
                      options.exactlyMxfp8(*stored.file, stored.offset, stored.rows * stored.rowBytes / 2, stored.type);
   const uint32_t form = quant_float16_form(type, columns);
   const WeightForm loaded = weightForm(stored.type, WeightReader::Planes, options.weights, mxfp8, false);
-  const uint32_t format = loaded == WeightForm::Mxfp8  ? GGUF_FMT_MXFP8
-                          : loaded == WeightForm::Q8_0 ? GGUF_FMT_Q80
-                                                       : form;
+  uint32_t format = form;
+  if (loaded == WeightForm::Mxfp8) {
+    format = GGUF_FMT_MXFP8;
+  } else if (loaded == WeightForm::Q8_0) {
+    format = GGUF_FMT_Q80;
+  } else if (loaded == WeightForm::Fast) {
+    const bool isHyper = stored.name.find("hyper_connection") != std::string::npos ||
+                         stored.name.find("hc_") != std::string::npos;
+    if (isHyper) {
+      // HyperConnection 4-stream projections govern residual mixing and DFlash2 target features: keep exact Q8_0.
+      format = GGUF_FMT_Q80;
+    } else if (columns % 64 == 0) {
+      format = GGUF_FMT_AF6G64;
+    } else {
+      format = GGUF_FMT_Q80;
+    }
+  }
   if (format != form) {
     stored.float16Type = stored.type;
     stored.float16RowBytes = stored.rowBytes;

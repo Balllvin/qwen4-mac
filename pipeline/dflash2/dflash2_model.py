@@ -317,7 +317,7 @@ class DFlash2DraftModel(nn.Module):
         Returns h_final: [M, B, H].
         """
         M, B, H = block_emb.shape
-        dtype = torch.bfloat16 if torch.is_autocast_enabled() else self.fc.dtype
+        dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else self.fc.dtype
         inp_g = self.encode_context(feats.to(dtype))
         cos_ctx, sin_ctx = build_rope_cache(ctx_pos, self.head_dim, self.rope_theta, dtype=dtype)
         q_pos = anchor_pos[:, None] + torch.arange(B, device=anchor_pos.device)[None, :]

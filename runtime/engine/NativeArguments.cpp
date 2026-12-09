@@ -207,9 +207,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--activations requires auto or bf16");
       result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {
-      if (value != "auto" && value != "original")
-        throw UsageError("--weights requires original or auto");
-      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+      if (value != "auto" && value != "original" && value != "fast")
+        throw UsageError("--weights requires original, auto, or fast");
+      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0
+                     : value == "fast" ? model::gguf::Float16Weights::Fast
+                                       : model::gguf::Float16Weights::Published;
     } else if (option == "--verify-rows") {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");

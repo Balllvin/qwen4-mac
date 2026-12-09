@@ -173,7 +173,21 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   // One pair table where gate and up share their formats, one each otherwise.
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
-  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
+  const auto nvfp4Only = [&](const BlockExpertProjection &p) noexcept {
+    return p.routed.formatId == GGUF_FMT_NVFP4 && (!shape.sharedSlices || p.shared.formatId == GGUF_FMT_NVFP4);
+  };
+  const auto nvfp4Kernel = [&](uint32_t partitions) {
+    return "nvfp4_moe_m" + std::to_string(plan.tileRows()) + (partitions > 1 ? "k" + std::to_string(partitions) : "");
+  };
+  const bool pureNvfp4GateUp = activation.empty() && nvfp4Only(gate) && nvfp4Only(up) && gateUpPartitions <= 2 &&
+                               !(plan.tileRows() == 64 && gateUpPartitions > 1) &&
+                               !(plan.tileRows() == 64 && shape.sharedSlices > 1);
+  const bool pureNvfp4Down = nvfp4Only(down) && downPartitions <= 2 &&
+                             !(plan.tileRows() == 64 && downPartitions > 1) &&
+                             !(plan.tileRows() == 64 && shape.sharedSlices > 1);
+  graph.add((pureNvfp4GateUp ? nvfp4Kernel(gateUpPartitions) + "_gate_up" + slices
+                             : kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices +
+                                   activation),
             {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
              gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
              up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
@@ -182,16 +196,18 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
                                 plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+  if (!pureNvfp4GateUp)
+    graph.specialize(
+        passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
-  graph.add(kernel(downPartitions) + "_down" + slices,
+  graph.add((pureNvfp4Down ? nvfp4Kernel(downPartitions) : kernel(downPartitions)) + "_down" + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
                                 floorSlots, chunkSlots, range},
             {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
+  if (!pureNvfp4Down) graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
   graph.addresses(weights.chunks.planes());
 }
 

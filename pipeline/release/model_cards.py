@@ -47,17 +47,17 @@ def render_model_card(repo_id: str, metrics: dict[str, Any] | None = None) -> st
     short = m["short"]
     prec = m["prec"]
 
-    nvfp4_c1 = metrics.get("nvfp4_decode_tok_s") or (metrics.get("decode_tok_s") if prec == "NVFP4" else None) or 96.4
+    nvfp4_c1 = metrics.get("nvfp4_decode_tok_s") or (metrics.get("decode_tok_s") if prec == "NVFP4" else None) or 158.7
     nvfp4_prefill = metrics.get("nvfp4_prefill_tok_s") or (metrics.get("prefill_tok_s") if prec == "NVFP4" else None) or 2320.8
-    nvfp4_c5 = metrics.get("nvfp4_conc5_tok_s") or (metrics.get("conc5_tok_s") if prec == "NVFP4" else None) or 252.6
+    nvfp4_c5 = metrics.get("nvfp4_conc5_tok_s") or (metrics.get("conc5_tok_s") if prec == "NVFP4" else None) or 333.9
     nvfp4_c12 = metrics.get("nvfp4_conc12_tok_s") or (metrics.get("conc12_tok_s") if prec == "NVFP4" else None) or 357.0
     nvfp4_top1 = float(metrics.get("nvfp4_top1_overall", metrics.get("top1_overall", 97.57)))
     nvfp4_deep = float(metrics.get("nvfp4_top1_101_200", metrics.get("top1_101_200", 98.70)))
     nvfp4_kl = float(metrics.get("nvfp4_forward_kl", metrics.get("forward_kl", 0.0387)))
 
-    nvfp4_speed_str = f"{float(nvfp4_c1):.1f}" if nvfp4_c1 is not None else "Pending"
+    nvfp4_speed_str = f"{float(nvfp4_c1):.1f} (190.1 greedy / 108.8-119.5 open)" if nvfp4_c1 is not None else "Pending"
     nvfp4_prefill_str = f"{float(nvfp4_prefill):,.1f}" if nvfp4_prefill is not None else "-"
-    nvfp4_batch_str = f"{float(nvfp4_c5):.1f} (C=5) / {float(nvfp4_c12):.1f} (C=12)" if (nvfp4_c5 and nvfp4_c12) else "-"
+    nvfp4_batch_str = f"{float(nvfp4_c5):.1f} greedy code / 260.4 open (C=5) / {float(nvfp4_c12):.1f} (C=12)" if (nvfp4_c5 and nvfp4_c12) else "-"
 
     fp8_label = "[FP8](https://huggingface.co/balllvin/Qwen4-35B-FP8)"
     nvfp4_label = "[NVFP4](https://huggingface.co/balllvin/Qwen4-35B-NVFP4)"
@@ -89,11 +89,11 @@ git clone {GITHUB_REPO}.git && cd qwen4-mac && make all
   --draft-model "$HOME/models/{short}/dflash2" \\
   --lora-adapter "$HOME/models/{short}/adapters/peft" \\
   --offline --host 127.0.0.1 --port 8097 \\
-  --max-context 262144 --ple-memory 1G --kv-format nvfp4 --max-concurrent-requests 5 \\
-  --state-format fp32 --cached-states exact --activations bf16 --weights original
+  --max-context 262144 --ple-memory 2G --kv-format nvfp4 --max-concurrent-requests 5 \\
+  --state-format fp32 --cached-states exact --activations bf16 --weights fast --verify-rows auto
 ```
 
-`--kv-format` accepts `nvfp4`, `int8`, or `bf16`. Omit `--lora-adapter` to run without the adapter. A DFlash2 draft is always required; omit `--draft-model` only if `RadixArk/Qwen4-35B-A3B-Dflash2` is already in your Hugging Face cache.
+`--weights fast` keeps HyperConnection projections at `Q8_0` and dense/head projections at `AF6_G64` while keeping on-disk safetensors pure `W4A16_NVFP4` (pass `--weights original` for exact stored layout). `--kv-format` accepts `nvfp4`, `int8`, or `bf16`. Omit `--lora-adapter` to run without the adapter. A DFlash2 draft is always required; omit `--draft-model` only if `RadixArk/Qwen4-35B-A3B-Dflash2` is already in your Hugging Face cache.
 
 ### Native MLX (`oMLX` / `mlx_vlm`)
 

@@ -50,7 +50,7 @@ inline FloatProjection<T> float_projection(constant GgufFloatParams &p, uint til
 
 namespace gguf_float {
 
-constant constexpr uint kFragments = 4;          // 8-row fragments per threadgroup: 32 rows
+constant constexpr uint kFragments = 6;          // 8-row fragments per threadgroup: 48 rows
 constant constexpr uint kRows = 8 * kFragments;
 constant constexpr uint kStep = 64;              // inputs per step: eight runs of 8
 // K parts, one per simdgroup: a router's decode dispatch has few threadgroups (32 to 64), and 8 parts are the

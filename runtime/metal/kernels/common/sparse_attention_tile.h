@@ -32,20 +32,22 @@ constant uint SplashSparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
 constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
-template <typename CacheElement> struct SplashSparseStep {
-  // A step's staged keys or values take 8 KiB in any format, which leaves
-  // the 96-row tile's scores and probabilities room in 32 KiB: 32 INT8 tokens
-  // or 16 BF16 tokens (NVFP4 dequantizes to BF16 in the stage).
+template <typename CacheElement, uint M = 96> struct SplashSparseStep {
+  // A step's staged keys or values take 8 KiB in INT8 (32 tokens) or BF16
+  // (16 tokens). NVFP4 dequantizes to BF16 in the stage, so a 96-row tile
+  // (GQA group 12) keeps 16 tokens in 32 KiB, while a <= 64-row tile
+  // (GQA group 8 on Qwen4-35B) fits 32 NVFP4 tokens in 32 KiB.
   static constexpr constant bool IsNvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
   static constexpr constant bool Quantized = is_same<CacheElement, int8_t>::value;
   using Stage = conditional_t<Quantized, int8_t, bfloat>;
-  static constexpr constant uint Blocks = Quantized ? 8 : 4;
+  static constexpr constant uint Blocks = (Quantized || (IsNvfp4 && M <= 64)) ? 8 : 4;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
 static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t>::Blocks == 0 &&
                   SplashSparsePartitionBlocks % SplashSparseStep<bfloat>::Blocks == 0 &&
-                  SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4>::Blocks == 0,
+                  SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4, 96>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4, 64>::Blocks == 0,
               "a partition unit is whole steps of every format");
 static_assert(SplashKvPageTokens % SplashSparseBlockTokens == 0,
               "a page holds whole blocks");
@@ -84,12 +86,12 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
 // keeps its blocks' places apart (splash_sparse_attention_tile), so that the
 // other tiles' scratch is no larger.
 template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratch {
-  static constexpr constant uint Blocks = SplashSparseStep<CacheElement>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
-  static constexpr constant uint ScaleCount = SplashSparseStep<CacheElement>::Quantized ? Tokens : 1;
+  static constexpr constant uint Blocks = SplashSparseStep<CacheElement, M>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<CacheElement, M>::Tokens;
+  static constexpr constant uint ScaleCount = SplashSparseStep<CacheElement, M>::Quantized ? Tokens : 1;
   uint entries[Blocks];
   SplashKvPage pages[Blocks];
-  alignas(16) typename SplashSparseStep<CacheElement>::Stage stage[Tokens * HeadDim];
+  alignas(16) typename SplashSparseStep<CacheElement, M>::Stage stage[Tokens * HeadDim];
   alignas(16) float key_scales[ScaleCount];
   alignas(16) float value_scales[ScaleCount];
   alignas(16) float scores[M * Tokens];
@@ -304,11 +306,11 @@ inline void splash_sparse_attention_tile(
     threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint thread_index) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
-  constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
+  constexpr ushort N = SplashSparseStep<CacheElement, M>::Tokens;
+  constexpr uint Blocks = SplashSparseStep<CacheElement, M>::Blocks;
   constexpr ushort D = HeadDim;
-  constexpr bool Quantized = SplashSparseStep<CacheElement>::Quantized;
-  using StageElement = typename SplashSparseStep<CacheElement>::Stage;
+  constexpr bool Quantized = SplashSparseStep<CacheElement, M>::Quantized;
+  using StageElement = typename SplashSparseStep<CacheElement, M>::Stage;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
   const uint per_split = splash_sparse_split_entries(count, splits);

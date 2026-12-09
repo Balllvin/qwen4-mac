@@ -24,6 +24,10 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
     const uint4 p = F::codes(q);
     lo = half4(staged_linear<F>(p.x, k.s.x, k.m.x), staged_linear<F>(p.y, k.s.x, k.m.x));
     hi = half4(staged_linear<F>(p.z, k.s.y, k.m.y), staged_linear<F>(p.w, k.s.y, k.m.y));
+  } else if constexpr (F::Kind == QuantNvfp4) {   // pure-ALU bitwise E2M1 * scaled E4M3 -> half
+    const uint idx = F::indices(q);
+    lo = half4(float4(quant_nvfp4_word(idx)) * k.s.x);
+    hi = half4(float4(quant_nvfp4_word(idx >> 16)) * k.s.y);
   } else if constexpr (F::Kind == QuantCodebook) {   // value * s in Scale, then to half, as the reference rounds it
     typedef typename F::Scale S;
     const uchar4 b = as_type<uchar4>(F::indices(q));

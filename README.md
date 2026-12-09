@@ -11,7 +11,7 @@
 
 - **Native `NVFP4` QSA KV cache (`--kv-format nvfp4`):** `E2M1` + per-16 `FP8 E4M3` KV storage with vectorized path commits, cutting attention KV RAM by `3.3x` vs `bf16` (`1.56 GiB` at 256K, `3.12 GiB` at 512K, `6.25 GiB` at 1M) and `1.7x` vs `int8`.
 - **Exact `--lora-adapter` serving:** Apply an exact `BF16` / `FP16` / `F32` PEFT QSA LoRA (`q_proj, k_proj, v_proj, o_proj`) at runtime alongside quantized `FP8`, `NVFP4`, or `GGUF` base weights without modifying base weights.
-- **Apple M5 Pro `FP8 E4M3` & wide-head kernels:** Tuned `FP8 E4M3` linear/MoE GEMM, wide-head staged `lm_head`, lower threadgroup SRAM GDN decode kernels (`3`/`2` TGs/core), Stream-row HyperConnection norms, and BF16 DFlash2 draft logits + fused residual RMS kernels.
+- **Apple M5 Pro `FP8 E4M3`, `W4A16_NVFP4`, & wide-head kernels:** Register-lean native `W4A16_NVFP4` MoE kernels (`nvfp4_moe.metal`), `--weights fast` (`Q8_0` HyperConnection + `AF6_G64` dense/head), tuned `wideMatrixFallback` (`6 * cores`) + 48-row `gguf_float` tiling, `DFlashDraft` alternate-head warmup (zero mid-serve compiles), lower SRAM GDN decode kernels (`3`/`2` TGs/core), Stream-row HyperConnection norms, and specialized on-policy/QAT `DFlash2` (`v9`).
 - **`16`-lane concurrent batching (`--max-concurrent-requests 16`):** `AddressTable`-based per-lane bindings supporting up to `16` concurrent requests.
 - **Standalone optimization & release toolkit ([`pipeline/`](pipeline/README.md)):** Repeatable `BSD-1.0-Flash` curation/shaping, GRPO LoRA + MLX conversion, 3-pass `FP8` / `NVFP4` QAD, `DFlash2` distillation, and 3-repo Hugging Face publishing.
 
@@ -36,12 +36,13 @@ Measured end-to-end on a 20-core Apple M5 Pro (64 GB unified memory, `NVFP4` KV 
 
 | Configuration | `C=1` Decode | `4.4K` Prefill | `C=4` Agg Wall | `C=8` Agg Wall | `C=12` Agg Wall |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Qwen4-35B-NVFP4` + adapter (`--ple-memory 1G --max-concurrent-requests 5`, `normal` pressure) | 96.4 tok/s (`99.7` engine) | 2,320.8 tok/s (`7.3K`: 2,398.9) | 250.7 tok/s (`C=2`: 135.5 / `C=3`: 195.1) | - | `C=5`: 252.6 tok/s |
+| `Qwen4-35B-NVFP4` + adapter (`--weights fast`, `v9` `dflash2`, `C=5`, `normal` pressure) | 190.1 greedy (`198.0` eng) / 158.7 code (`T=0.7`) / 108.8–119.5 open | 2,320.8 tok/s (`7.3K`: 2,398.9) | 273.7 code / 233.0 open | - | `C=5`: 333.9 greedy (`343.1` code `T=0.7`) / 260.4–268.2 open |
+| `Qwen4-35B-NVFP4` base (no adapter, `C=5`, `normal` pressure) | 175.2 code (`185.7` eng) / 106.7 open | - | - | - | `C=5`: 318.5 code / 277.5 open |
+| `Qwen4-35B-NVFP4` + adapter baseline (`--weights auto`, `orig dflash2`, `C=5`) | 137.8 code / 89.5 open | - | 241.8 code / 209.0 open | - | `C=5`: 284.5 code / 220.5 open |
 | `Qwen4-35B-NVFP4` + adapter (`--ple-memory 1G --max-concurrent-requests 16`, `normal` pressure) | 123.0 tok/s warm (`169.4` peak) | 1,765.4 tok/s | 242.3 tok/s | 329.2 tok/s | 357.0 tok/s (`C=16`: 436.9) |
-| `Qwen4-35B-GGUF` (`Q4_K_M` + `dflash2`) | 173.5 tok/s (`157.4` wall) | - | 293.3 tok/s | 389.4 tok/s | - |
-| `Qwen4-35B-FP8` (resident experts, `--ple-memory 2G`) | 143.7 tok/s (`132.3` wall) | - | - | - | - |
-| `Qwen4-35B-FP8` + adapter (`--expert-memory 24G --max-concurrent-requests 16`) | 122.6 tok/s warm | - | 235.7 tok/s | 298.9 tok/s | 326.9 tok/s (`C=16`: 322.7) |
-| `Qwen4-35B-FP8` + adapter (`--expert-memory 23G --max-concurrent-requests 12`, `normal` pressure) | 90.9 tok/s gen | 2,194.6 tok/s | 152.8 tok/s | 234.9 tok/s | 259.8 tok/s |
+| `Qwen4-35B-GGUF` (`Q4_K_M` + `dflash2`, base) | 173.5 tok/s (`157.4` wall) | - | 293.3 tok/s | 389.4 tok/s | - |
+| `Qwen4-35B-FP8` (resident experts, `--ple-memory 2G`, base) | 143.7 tok/s (`132.3` wall) | - | - | - | - |
+| `Qwen4-35B-FP8` + adapter (`--expert-memory 23G --ple-memory 1G`, `normal` pressure) | 75.6 code (`85.0` eng) / 56.6 open (`61.9` eng) | 2,194.6 tok/s | 152.8 tok/s | 234.9 tok/s | `C=5`: 147.7 code / 137.1 open (`C=12`: 259.8) |
 
 ## Quick Start
 
@@ -62,11 +63,11 @@ Serve `Qwen4-35B-NVFP4` locally with `NVFP4` KV cache, optional `--lora-adapter`
   --draft-model ~/models/Qwen4-35B-NVFP4/dflash2 \
   --lora-adapter ~/models/Qwen4-35B-NVFP4/adapters/peft \
   --offline --host 127.0.0.1 --port 8097 \
-  --max-context 262144 --ple-memory 1G --kv-format nvfp4 --max-concurrent-requests 5 \
-  --state-format fp32 --cached-states exact --activations bf16 --weights original
+  --max-context 262144 --ple-memory 2G --kv-format nvfp4 --max-concurrent-requests 5 \
+  --state-format fp32 --cached-states exact --activations bf16 --weights fast --verify-rows auto
 ```
 
-`python3 -m install.launcher serve` accepts the same flags (for `Qwen4-35B-FP8` on `64 GB` Macs with concurrency, pass `--expert-memory 23G --max-concurrent-requests 12` to maintain `normal` memory pressure). Omit `--lora-adapter` to serve base weights alone; `qwen4-mac` always requires a DFlash2 draft (omit `--draft-model` only if `RadixArk/Qwen4-35B-A3B-Dflash2` is already cached).
+`python3 -m install.launcher serve` accepts the same flags (pass `--weights fast` for `NVFP4` speed using `Q8_0` HyperConnection + `AF6_G64` dense/head while keeping on-disk safetensors pure `W4A16_NVFP4`, or `--weights original` for exact stored layout; for `Qwen4-35B-FP8` on `64 GB` Macs with concurrency, pass `--expert-memory 23G --max-concurrent-requests 12` to maintain `normal` memory pressure). Omit `--lora-adapter` to serve base weights alone; `qwen4-mac` always requires a DFlash2 draft (omit `--draft-model` only if `RadixArk/Qwen4-35B-A3B-Dflash2` is already cached).
 
 For upstream `incoai/splash` desktop builds (`Splash.dmg` / Homebrew) and non-Qwen4 models:
 
@@ -132,7 +133,7 @@ Reasoning follows the model's default. In Chat, use `"reasoning_effort": "none"`
 | `--draft-model DIR` | Use a local `DFlash2` speculative drafter directory (e.g. `~/models/Qwen4-35B-FP8/dflash2`). |
 | `--kv-format nvfp4` | Use native `NVFP4` KV cache (`3.3x` smaller than `bf16`; choices: `nvfp4`, `int8`, `bf16`). |
 | `--ple-memory 2G` | Stream the PLE n-gram table from SSD via a bounded host row cache (`off` loads full table). |
-| `--weights original` | Load quantized weights in exact stored layout (`auto` converts 16-bit projections to `Q8_0`). |
+| `--weights fast` | Fast runtime layout for 16-bit matrices (`Q8_0` HyperConnection + `AF6_G64` head/dense); `original` keeps exact stored layout; `auto` converts 16-bit projections to `Q8_0`. |
 | `--state-format fp32` | Recurrent state precision (`fp32` default; `bf16` halves per-lane state). |
 | `--cached-states exact` | Keep cached recurrent states unquantized (`int8` default). |
 | `--activations bf16` | Keep activations in BF16 (default for Qwen4-35B-A3B and Inkling-2). |

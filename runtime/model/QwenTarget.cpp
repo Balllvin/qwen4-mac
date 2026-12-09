@@ -318,15 +318,15 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   const uint32_t qOut = (geometry_.attentionGate ? 2u : 1u) * geometry_.attentionWidth;
   const uint32_t kvWidth = geometry_.attentionKvHeads * geometry_.attentionHeadDimension;
-  if (mixer.lora.q)
-    ops::Lora::add(step.graph, b.normalized, b.fullPacked, b.loraScratch, *mixer.lora.q, step.rows,
-                   geometry_.hiddenSize, geometry_.packedFullWidth, 0);
-  if (mixer.lora.k)
-    ops::Lora::add(step.graph, b.normalized, b.fullPacked, b.loraScratch, *mixer.lora.k, step.rows,
-                   geometry_.hiddenSize, geometry_.packedFullWidth, qOut);
-  if (mixer.lora.v)
-    ops::Lora::add(step.graph, b.normalized, b.fullPacked, b.loraScratch, *mixer.lora.v, step.rows,
-                   geometry_.hiddenSize, geometry_.packedFullWidth, qOut + kvWidth);
+  std::array<ops::LoraBatchEntry, 3> qkvLora{};
+  size_t qkvLoraCount = 0;
+  if (mixer.lora.q) qkvLora[qkvLoraCount++] = {&*mixer.lora.q, 0};
+  if (mixer.lora.k) qkvLora[qkvLoraCount++] = {&*mixer.lora.k, qOut};
+  if (mixer.lora.v) qkvLora[qkvLoraCount++] = {&*mixer.lora.v, qOut + kvWidth};
+  if (qkvLoraCount)
+    ops::Lora::addBatch(step.graph, b.normalized, b.fullPacked, b.loraScratch,
+                        std::span(qkvLora).first(qkvLoraCount), step.rows,
+                        geometry_.hiddenSize, geometry_.packedFullWidth);
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,

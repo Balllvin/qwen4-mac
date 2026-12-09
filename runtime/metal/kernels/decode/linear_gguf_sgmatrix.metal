@@ -90,6 +90,8 @@ inline bfloat2 operand(typename F::Chunk ch, uint f, threadgroup const bfloat2 *
     return bfloat2(float2(pair & 0xFFFFu, pair >> 16));   // exact: bf16 holds every integer to 256
   } else if constexpr (F::Kind == QuantLinear) {
     return as_type<bfloat2>(F::codes(ch)[f] + S::Operand * 0x00010001u);   // Operand in both halves
+  } else if constexpr (F::Kind == QuantNvfp4) {
+    return bfloat2(kNvfp4PairTable[(F::indices(ch) >> (8 * f)) & 0xFFu]);
   } else if constexpr (F::Kind == QuantCodebook) {
     return lut[(F::indices(ch) >> (8 * f)) & 0xFFu];
   } else if constexpr (F::Kind == QuantInt8) {

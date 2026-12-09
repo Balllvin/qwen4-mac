@@ -212,7 +212,7 @@ struct Image {
 // for, or as their files store them, which --weights original does. Every decode
 // cycle reads a projection whole, and Q8_0 holds a value in 1.06 bytes where
 // a 16-bit plane takes 2.02.
-enum class Float16Weights : uint8_t { Q8_0, Published };
+enum class Float16Weights : uint8_t { Q8_0, Published, Fast };
 
 // How a target's images are planned: with streamExperts, every MoE layer's
 // routed experts stream (Image::experts) instead of loading with it; with
@@ -244,7 +244,7 @@ enum class WeightReader : uint8_t { Planes, FloatKernel };
 // The forms a weight loads in: as its file stores it, or built from its
 // values (by the writer, TensorRows::float16RowBytes and
 // Conversion::NarrowToBfloat16).
-enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
+enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Fast, Bfloat16 };
 
 // The form a weight of `type` that `reader` reads loads in: the one rule both
 // planners take every weight's form from (float16Planes, floatKernelType), in

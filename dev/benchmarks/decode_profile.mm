@@ -1,7 +1,8 @@
 // Per-kernel GPU time attribution for the production executor.
 //
-//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16]
+//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4]
 //                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE]
+//                  [--lora-adapter PATH]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
 //                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
@@ -690,8 +691,9 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
-                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16] "
+                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--lora-adapter PATH] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
@@ -712,6 +714,7 @@ int main(int argc, char **argv) {
       std::vector<ops::ImageGrid> grids;
       // Streamed routed experts and PLE table (tools/LoadOptions.hpp).
       model::ModelLoadOptions loadOptions;
+      std::optional<std::filesystem::path> loraAdapter;
       bool textOptions = false;
       std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
@@ -761,9 +764,11 @@ int main(int argc, char **argv) {
         }
         else if (option == "--kv-format") {
           const std::string_view value(argv[index + 1]);
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          if (value != "int8" && value != "bf16" && value != "nvfp4")
+            throw std::invalid_argument("--kv-format takes int8, bf16 or nvfp4");
+          format = value == "int8"  ? kv::Format::Int8
+                 : value == "nvfp4" ? kv::Format::Nvfp4
+                                    : kv::Format::BFloat16;
           textOptions = true;
         } else if (option == "--state-format") {
           const std::string_view value(argv[index + 1]);
@@ -772,6 +777,12 @@ int main(int argc, char **argv) {
           stateFormat = value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
           textOptions = true;
         } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions)) {
+          textOptions = true;
+        } else if (option == "--lora-adapter") {
+          const std::string_view value(argv[index + 1]);
+          if (value.empty())
+            throw std::invalid_argument("--lora-adapter requires a path");
+          loraAdapter = std::filesystem::absolute(std::filesystem::path(value));
           textOptions = true;
         } else if (option == "--verify-rows") {
           const std::string_view value(argv[index + 1]);
@@ -887,9 +898,20 @@ int main(int argc, char **argv) {
         return 0;
       }
       // The model's record and its prompts, refused before Metal opens where they do not fit it.
-      const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (loraAdapter)
+        descriptor = model::withLoraAdapter(std::move(descriptor), *loraAdapter);
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
+      {
+        kv::Layout kvLayoutCheck = descriptor.targetKvLayout;
+        kvLayoutCheck.format = format;
+        if (!kvLayoutCheck.valid())
+          throw std::invalid_argument(
+              format == kv::Format::Nvfp4
+                  ? "--kv-format nvfp4 requires a block-sparse (QSA) model with head_dim divisible by 16"
+                  : "invalid KV cache layout for model");
+      }
       metal::MetalBackend backend(argv[1]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);

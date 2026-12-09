@@ -321,7 +321,9 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   const auto passesTime = [&](const Layers &l) {
     std::vector<splash::metal::ComputeDispatch> passes;
     for (const splash::metal::ComputeDispatch &dispatch : l.graph.dispatches())
-      if (dispatch.pipelineName.rfind("moe_expert_", 0) == 0) passes.push_back(dispatch);
+      if (dispatch.pipelineName.rfind("moe_expert_", 0) == 0 ||
+          dispatch.pipelineName.rfind("nvfp4_moe_", 0) == 0)
+        passes.push_back(dispatch);
     std::vector<double> samples;
     for (uint32_t i = 0; i < rounds; ++i)
       samples.push_back(backend.submitCommandAsync(passes).wait().gpuSeconds * 1e3 / l.buffers.size());

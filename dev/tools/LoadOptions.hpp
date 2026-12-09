@@ -50,8 +50,11 @@ namespace splash::tools {
 [[nodiscard]] inline bool takeLoadOption(std::string_view option, std::string_view value,
                                          model::ModelLoadOptions &options) {
   if (option == "--weights") {
-    if (value != "auto" && value != "original") throw std::invalid_argument("--weights takes original or auto");
-    options.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+    if (value != "auto" && value != "original" && value != "fast")
+      throw std::invalid_argument("--weights takes original, auto, or fast");
+    options.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0
+                    : value == "fast" ? model::gguf::Float16Weights::Fast
+                                      : model::gguf::Float16Weights::Published;
     return true;
   }
   const bool experts = option == "--expert-memory";

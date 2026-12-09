@@ -275,12 +275,55 @@ void quantizeMxfp8Block(const float *values, uint8_t *block, const std::string &
 // 32 values built as quantizeQ8_0Block rounds them or as quantizeMxfp8Block
 // holds them. One read per run of rows when they are read whole, else per
 // row.
+template <uint32_t Bits>
+void quantizeAfG64Block(const float *values, uint8_t *block, const std::string &name) {
+  constexpr float maxCode = static_cast<float>((1u << Bits) - 1u);
+  bool finite = true;
+  float minimum = values[0], maximum = values[0];
+  for (uint32_t i = 0; i < 64; ++i) {
+    finite &= std::isfinite(values[i]);
+    minimum = std::min(minimum, values[i]);
+    maximum = std::max(maximum, values[i]);
+  }
+  if (!finite) throw GgufError(name + " holds a value AF" + std::to_string(Bits) + "G64 cannot hold");
+  maximum = std::max(0.0F, maximum);
+  const bool minimumEdge = std::fabs(minimum) > std::fabs(maximum);
+  float step = std::max((maximum - minimum) / maxCode, 1e-7F);
+  if (!minimumEdge) step = -step;
+  const float edge = minimumEdge ? minimum : maximum;
+  const float q0 = std::round(edge / step);
+  float offset = 0.0F;
+  if (q0 != 0.0F) {
+    step = edge / q0;
+    offset = edge;
+  }
+  std::array<uint8_t, 64> code{};
+  for (uint32_t i = 0; i < 64; ++i)
+    code[i] = static_cast<uint8_t>(std::clamp(std::round((values[i] - offset) / step), 0.0F, maxCode));
+  const uint16_t scale = roundBfloat16(step), bias = roundBfloat16(offset);
+  std::memcpy(block, &scale, 2);
+  std::memcpy(block + 2, &bias, 2);
+  if constexpr (Bits == 4) {
+    for (uint32_t i = 0; i < 64; i += 2)
+      block[4 + i / 2] = static_cast<uint8_t>(code[i] | (code[i + 1] << 4));
+  } else {
+    static_assert(Bits == 6);
+    uint8_t *dst = block + 4;
+    for (uint32_t i = 0; i < 64; i += 4, dst += 3) {
+      const uint32_t packed = uint32_t(code[i]) | (uint32_t(code[i + 1]) << 6) |
+                              (uint32_t(code[i + 2]) << 12) | (uint32_t(code[i + 3]) << 18);
+      dst[0] = static_cast<uint8_t>(packed & 0xFFu);
+      dst[1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+      dst[2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+    }
+  }
+}
+
 void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column,
                          uint64_t span, uint8_t *to) {
   const uint32_t id = gguf_format_of(rows.type);
-  if (id != GGUF_FMT_Q80 && id != GGUF_FMT_MXFP8)
-    throw GgufError("16-bit values are built into Q8_0 or MXFP8 rows alone: " + rows.name);
-  const bool mxfp8 = id == GGUF_FMT_MXFP8;
+  if (id != GGUF_FMT_Q80 && id != GGUF_FMT_MXFP8 && id != GGUF_FMT_AF4G64 && id != GGUF_FMT_AF6G64)
+    throw GgufError("16-bit values are built into Q8_0, MXFP8, AF4_G64, or AF6_G64 rows alone: " + rows.name);
   const QuantFormat &format = kQuantFormats[id];
   if (column % format.block_bytes || span % format.block_bytes)
     throw GgufError(std::string(format.name) + " rows are built by whole blocks: " + rows.name);
@@ -288,6 +331,10 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   const uint64_t perRead = span == rows.rowBytes ? count : 1, blocks = span / format.block_bytes;
   std::vector<uint8_t> source(perRead * blocks * format.block_elements * 2);
   std::vector<float> values(source.size() / 2);
+  const auto encodeBlock = id == GGUF_FMT_MXFP8    ? quantizeMxfp8Block
+                         : id == GGUF_FMT_AF4G64   ? quantizeAfG64Block<4>
+                         : id == GGUF_FMT_AF6G64   ? quantizeAfG64Block<6>
+                                                   : quantizeQ8_0Block;
   for (uint64_t row = 0; row < count; row += perRead) {
     rows.file->readData(rows.offset + (start + row) * rows.float16RowBytes +
                             column / format.block_bytes * format.block_elements * 2,
@@ -298,8 +345,7 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       values[i] = widenFloat16(bits, float16);
     }
     for (uint64_t b = 0; b < perRead * blocks; ++b)
-      (mxfp8 ? quantizeMxfp8Block : quantizeQ8_0Block)(values.data() + b * format.block_elements,
-                                                        to + row * span + b * format.block_bytes, rows.name);
+      encodeBlock(values.data() + b * format.block_elements, to + row * span + b * format.block_bytes, rows.name);
   }
 }
 

@@ -298,8 +298,8 @@ struct SparseRowStore::Impl {
     readLatency.add(nanosecondsSince(started));
   }
   void count(const SsdReaders::Tally &tally) {
-    readRetries.fetch_add(tally.retries, std::memory_order_relaxed);
-    readErrors.fetch_add(tally.failures, std::memory_order_relaxed);
+    if (tally.retries) readRetries.fetch_add(tally.retries, std::memory_order_relaxed);
+    if (tally.failures) readErrors.fetch_add(tally.failures, std::memory_order_relaxed);
   }
 
   // Runs on the thread that read a prefetch's last row: its rows enter the
@@ -322,9 +322,12 @@ struct SparseRowStore::Impl {
           ++read;
         }
     }
-    readBytes.fetch_add(read * table.rowBytes, std::memory_order_relaxed);
-    prefetchRead.fetch_add(read, std::memory_order_relaxed);
-    prefetchDropped.fetch_add(prefetch.ids.size() - read, std::memory_order_relaxed);
+    if (read) {
+      readBytes.fetch_add(read * table.rowBytes, std::memory_order_relaxed);
+      prefetchRead.fetch_add(read, std::memory_order_relaxed);
+    }
+    if (const uint64_t dropped = prefetch.ids.size() - read)
+      prefetchDropped.fetch_add(dropped, std::memory_order_relaxed);
     const std::lock_guard lock(prefetchMutex);
     prefetch.ended = true;
     prefetchingRows -= prefetch.ids.size();
@@ -399,28 +402,30 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   if (s.poisoned.load(std::memory_order_acquire)) s.throwPoisoned();
   if (adoptPrefetch) s.adoptPrefetches();
   if (s.poisoned.load(std::memory_order_acquire)) s.throwPoisoned();
-  try {
-    s.reader->checkUnchanged();
-  } catch (const std::exception &error) {
-    s.poison(error.what());
-    s.throwPoisoned();
-  }
 
   // Distinct ids, in order of first use.
-  s.distinct.begin(ids.size());
   s.unique.clear();
-  for (size_t i = 0; i < ids.size(); ++i) {
-    const uint32_t id = ids[i];
+  if (ids.size() == 1) {
+    const uint32_t id = ids[0];
     if (id >= s.table.rows)
       throw SparseRowError("row " + std::to_string(id) + " is past the end of " + s.table.name);
-    const auto [order, added] = s.distinct.add(id);
-    if (added) s.unique.push_back(id);
-    slots[i] = order;
+    s.unique.push_back(id);
+    slots[0] = 0;
+  } else if (!ids.empty()) {
+    s.distinct.begin(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const uint32_t id = ids[i];
+      if (id >= s.table.rows)
+        throw SparseRowError("row " + std::to_string(id) + " is past the end of " + s.table.name);
+      const auto [order, added] = s.distinct.add(id);
+      if (added) s.unique.push_back(id);
+      slots[i] = order;
+    }
   }
 
   // Cached rows are copied out while the cache cannot evict them.
   s.missing.clear();
-  {
+  if (!s.unique.empty()) {
     const std::lock_guard lock(s.cacheMutex);
     const size_t uniqueCount = s.unique.size();
     for (uint32_t u = 0; u < uniqueCount; ++u) {
@@ -435,45 +440,75 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
     }
   }
 
-  if (!s.missing.empty()) {
-    // Order missing reads by file offset for page-cache/NVMe locality.
-    std::sort(s.missing.begin(), s.missing.end(),
-              [&](uint32_t a, uint32_t b) { return s.unique[a] < s.unique[b]; });
-    s.destinations.clear();
-    for (const uint32_t u : s.missing) s.destinations.push_back(rows.data() + uint64_t{u} * rowBytes);
-    // No reader writes into `rows` once the reads returned.
-    SsdReaders::Tally tally;
+  if (s.missing.empty()) {
     try {
-      if (s.missing.size() == 1) {
-        try {
-          s.readRow(s.unique[s.missing[0]], s.destinations[0]);
-        } catch (...) {
-          ++tally.retries;
-          try {
-            s.readRow(s.unique[s.missing[0]], s.destinations[0]);
-          } catch (...) {
-            ++tally.failures;
-            s.count(tally);
-            throw;
-          }
-        }
-        s.count(tally);
-      } else {
-        s.options.readers->run(
-            s.missing.size(), [&](size_t index) { s.readRow(s.unique[s.missing[index]], s.destinations[index]); },
-            &tally);
-        s.count(tally);
-      }
-      s.readBytes.fetch_add(uint64_t{s.missing.size()} * rowBytes, std::memory_order_relaxed);
       s.reader->checkUnchanged();
     } catch (const std::exception &error) {
-      if (s.missing.size() > 1) s.count(tally);
       s.poison(error.what());
       s.throwPoisoned();
     }
+  } else {
+    const auto readOne = [&](uint32_t id, uint8_t *destination, SsdReaders::Tally &tally) {
+      try {
+        s.readRow(id, destination);
+      } catch (...) {
+        ++tally.retries;
+        try {
+          s.readRow(id, destination);
+        } catch (...) {
+          ++tally.failures;
+          throw;
+        }
+      }
+    };
+    // No reader writes into `rows` once the reads returned.
+    SsdReaders::Tally tally;
+    bool readsDone = false;
+    try {
+      if (s.missing.size() == 1) {
+        const uint32_t u = s.missing[0];
+        readOne(s.unique[u], rows.data() + uint64_t{u} * rowBytes, tally);
+        s.count(tally);
+      } else {
+        // Order missing reads by file offset for page-cache/NVMe locality.
+        std::sort(s.missing.begin(), s.missing.end(),
+                  [&](uint32_t a, uint32_t b) { return s.unique[a] < s.unique[b]; });
+        s.destinations.clear();
+        for (const uint32_t u : s.missing) s.destinations.push_back(rows.data() + uint64_t{u} * rowBytes);
+        if (s.options.readers->readers() == 0) {
+          for (size_t index = 0; index < s.missing.size(); ++index)
+            readOne(s.unique[s.missing[index]], s.destinations[index], tally);
+        } else {
+          s.options.readers->run(
+              s.missing.size(), [&](size_t index) { s.readRow(s.unique[s.missing[index]], s.destinations[index]); },
+              &tally);
+        }
+        s.count(tally);
+      }
+      readsDone = true;
+      s.readBytes.fetch_add(uint64_t{s.missing.size()} * rowBytes, std::memory_order_relaxed);
+      s.reader->checkUnchanged();
+    } catch (const std::exception &error) {
+      if (!readsDone) s.count(tally);
+      std::string message = error.what();
+      if (!readsDone) {
+        try {
+          s.reader->checkUnchanged();
+        } catch (const std::exception &changed) {
+          message = changed.what();
+        }
+      }
+      s.poison(message);
+      s.throwPoisoned();
+    }
     const std::lock_guard lock(s.cacheMutex);
-    for (size_t index = 0; index < s.missing.size(); ++index)
-      s.insert(s.unique[s.missing[index]], s.destinations[index]);
+    if (s.missing.size() == 1) {
+      const uint32_t u = s.missing[0];
+      s.insert(s.unique[u], rows.data() + uint64_t{u} * rowBytes);
+    } else {
+      for (size_t index = 0; index < s.missing.size(); ++index)
+        s.insert(s.unique[s.missing[index]], s.destinations[index]);
+    }
   }
 
   SparseRowStageResult result;
@@ -485,8 +520,8 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   counters.stages.fetch_add(1, std::memory_order_relaxed);
   counters.requested.fetch_add(ids.size(), std::memory_order_relaxed);
   counters.unique.fetch_add(result.uniqueRows, std::memory_order_relaxed);
-  counters.hits.fetch_add(result.hitRows, std::memory_order_relaxed);
-  counters.read.fetch_add(result.readRows, std::memory_order_relaxed);
+  if (result.hitRows) counters.hits.fetch_add(result.hitRows, std::memory_order_relaxed);
+  if (result.readRows) counters.read.fetch_add(result.readRows, std::memory_order_relaxed);
   counters.latency.add(result.nanoseconds);
   return result;
 }
