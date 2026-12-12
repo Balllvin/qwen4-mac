@@ -2049,10 +2049,31 @@ void testOneRequestPublishesJunctionAndLatestReplayState() {
           "one request did not retain both sparse composite states");
 }
 
-// A junction costs a cached state, its capture and a draft window of
-// draft context, so it is planned only where it saves a later request at
-// least a draft window of prefill: at a branch point that far past the state
-// the request resumes from.
+void testShortReplayJunction() {
+  struct Case {
+    uint32_t shared, total, expected;
+  };
+  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+  for (const auto [shared, total, expected] : {Case{480, 545, 0}, Case{512, 577, 512},
+                                               Case{800, window - 1, 800}, Case{800, window, 0}}) {
+    test::EngineHarness h({.pages = 256, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+    for (uint32_t id = 1; id <= 3; ++id) {
+      std::vector<uint32_t> prompt(total, 10'000 + id);
+      std::iota(prompt.begin(), prompt.begin() + shared, 1);
+      h.engine.submit(request(id, prompt));
+      h.runUntilIdle();
+    }
+    const auto &spans = h.model.plans.at(2).captureSpans;
+    require(spans.size() == 1 && spans.front().begin == 0 &&
+                spans.front().end == total,
+            "short edit added draft capture rows");
+    require(h.events.starts.back() == expected,
+            "short edit did not use the expected shared state");
+  }
+}
+
+// A longer replay can require an additional draft window, so only keep a
+// junction that saves at least that much prefill. Ignore tiny edits too.
 void testLazyJunctionNeedsADraftWindowOfGain() {
   test::EngineHarness h({.pages = 256, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Executor &executor = h.model;
@@ -3511,6 +3532,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testSharedPrefillBoundaryStopsAtTheFirstDifferentImage",
        testSharedPrefillBoundaryStopsAtTheFirstDifferentImage},
       {"testOneRequestPublishesJunctionAndLatestReplayState", testOneRequestPublishesJunctionAndLatestReplayState},
+      {"testShortReplayJunction", testShortReplayJunction},
       {"testLazyJunctionNeedsADraftWindowOfGain", testLazyJunctionNeedsADraftWindowOfGain},
       {"testLatestReplayDenialRecyclesOlderStateNotTheJunction",
        testLatestReplayDenialRecyclesOlderStateNotTheJunction},

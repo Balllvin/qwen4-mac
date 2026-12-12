@@ -6,7 +6,7 @@ Build with `make all` on the Mac. The offline profile expects a local NVFP4 bund
 MODEL_DIR="$HOME/models/qwen4/Qwen4-35B-NVFP4" scripts/serve-agents.sh
 ```
 
-This starts the local model on loopback port 8097. Override `PORT`, `LANES`, `MAX_MEMORY`, `PLE_MEMORY` (bytes), `CACHE_DIR`, `CACHE_DISK` and `HISTORY_SPACING` as needed. The default SSD cache lives under `~/.bs/kv-cache-splash`. Choose a separate directory if another application cleans this path. A build or model change can invalidate restore points. Check `/status` before sending traffic.
+This starts the local model on loopback port 8097. Override `PORT`, `LANES`, `DECODE_SHARE`, `MAX_MEMORY`, `PLE_MEMORY` (bytes), `CACHE_DIR`, `CACHE_DISK` and `HISTORY_SPACING` as needed. The default SSD cache lives under `~/.bs/kv-cache-splash`. Choose a separate directory if another application cleans this path. A build or model change can invalidate restore points. Check `/status` before sending traffic.
 
 ## Why concurrency can collapse
 
@@ -54,3 +54,30 @@ To isolate the lane choice under normal pressure, both configurations below used
 The profile defaults to 16 lanes for bursts up to 16. Use `LANES=10` if most bursts are smaller. At 20 clients, some requests still wait for a second wave and p95 increased. The first cold 40K shared prefix took 16.8 s to first token with ten clients on ten lanes. Expect independently cold contexts to cost more prefill time. A 262,144-token per-request limit is not a guarantee that all lanes can simultaneously hold distinct contexts of that size.
 
 Track `memory_governor.system_pressure`, `admission.waiting_memory`, `state.in_use_evictions` and `disk.written_last_day_bytes` in `/status`. Check the width distribution in `/metrics` during overlapping requests. Reducing the engine budget leaves less room for resident history and can increase SSD writes. If disk churn is high, try `HISTORY_SPACING=8192` and measure replay on edited turns before keeping the change.
+
+## Revisions within a draft window
+
+A match in the KV tree alone cannot resume a recurrent model. If two prompts diverge after a common run of pages, the second can save the exact recurrent and draft state where they diverge. The third prompt can then start there. For replays shorter than 2,048 tokens the draft already captures every row, so the engine now considers branches that save at least 512 tokens past the restored state. Longer replays keep the 2,048-token threshold. A saved branch still costs a buffer, a prefill split and potentially an SSD write. A one-off edit can cost more. Eviction, cache isolation, token boundaries and the absence of a deeper cached state can prevent a hit.
+
+On an idle endpoint, run the following with a fresh salt. Two priming turns establish the branch. Each subsequent revision runs once on the same branch and once with a fresh cache namespace, alternating order. The input and output limit match within each pair. The JSONL phases are `prime`, `edit` and `cold`. Check `cached` to see what actually happened. The cold control measures the cost of recomputing the same prompt on the same server.
+
+```sh
+python3 dev/benchmarks/serving/agent_burst.py --paired --details \
+  --salt edit-trial-1 --lanes 8 16 1 --rounds 6 --lines 160
+```
+
+`stream_decode_median` uses the server rate after the first token batch. It includes gaps when the engine works on other prompts. `stream_wall_median` and `stream_wall_min` include waiting, prefill and streaming, measured by the client for each request. `--details` includes each stream in lane order. Aggregate `tok_s` uses the whole burst's makespan. A faster stream can finish before others and the sum of individual rates need not equal aggregate throughput.
+
+In an eight-client before/after run with the default engine decode share of 0.5, all six revisions previously started at token zero. With the new rule the last four started at token 800 of 854. Across those four bursts the median TTFT fell from 2,135 to 467 ms, total output rose from 230 to 318 tok/s and median per-stream wall rate rose from 30.7 to 41.9 tok/s. Median decode fell slightly from 47.5 to 46.1 tok/s. Including both priming turns, pooled throughput rose from 231 to 255 tok/s. The runs were sequential and GPU speed varied.
+
+The profile keeps the engine default `DECODE_SHARE=0.5`, which reserves more time for streams already generating while prompts arrive. To repeat the next experiment start with `DECODE_SHARE=0.2 scripts/serve-agents.sh` when the endpoint is stopped. A lower value allows more prompt work between decode commands. Check for pauses on existing streams before switching. Concurrent traffic and variable GPU speed prevented a clean comparison between scheduling settings.
+
+The following same-process paired run used a decode share of 0.2. Each cell gives the median of four burst measurements per condition, with 192 output tokens per request. The edit reused 800 tokens per client and the cold control reused zero. The last column includes the first two priming bursts and excludes the cold controls.
+
+| Clients | TTFT ms, cold → edit | Total tok/s | Decode tok/s per stream | Wall tok/s per stream | Total tok/s including priming |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 459 → 79 | 105 → 123 | 140.8 → 129.5 | 105 → 123 | 114 |
+| 8 | 2,225 → 319 | 219 → 386 | 40.6 → 54.3 | 28.1 → 49.9 | 305 |
+| 16 | 4,581 → 461 | 226 → 472 | 22.2 → 34.0 | 14.8 → 30.6 | 355 |
+
+At 16 clients the median burst p95 TTFT fell from 8.80 s to 0.76 s. SSD writes counted during these four cold and four edited bursts totaled 4.62 and 4.55 GB respectively. Writes are asynchronous and can include earlier evictions. This test measures less prefill contention. It does not establish a faster GPU decode kernel or a general gain for already cached, unique or cold prompts.

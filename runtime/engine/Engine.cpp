@@ -21,9 +21,10 @@ constexpr double kHealthCheckIntervalMilliseconds = 1000.0;
 // A mask request the server leaves unanswered for supervision::kMaskWait
 // fails its request; the batch's command slot is not held longer.
 constexpr double kMaskWaitMilliseconds = double(supervision::kMaskWait.count());
-// A junction costs a cached state, its capture and up to a draft window of
-// draft-context rows; a later request must save at least that much prefill.
-constexpr uint32_t kMinimumJunctionGain = model::ExecutionLimits::draftContextTokens;
+// A repeated edit within one draft window can split the existing capture
+// span without computing more draft rows. Still amortize the state buffer
+// and prefill split over a substantial shared prefix.
+constexpr uint32_t kShortReplayJunctionGain = 512;
 
 constexpr std::string_view kKvUnreadableMessage =
     "KV of an earlier part of the conversation could not be read from the SSD cache";
@@ -1312,7 +1313,11 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
            stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
   }
-  if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
+  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+  const uint32_t minimumGain = active.replayTokens - stateBoundary < window
+                                   ? kShortReplayJunctionGain
+                                   : window;
+  if (junctionBoundary > stateBoundary && junctionBoundary - stateBoundary >= minimumGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
   // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,
   // which a reclaim writes to the SSD as any other; it keeps the lane's last checkpoint cached (keepsCheckpoint) for

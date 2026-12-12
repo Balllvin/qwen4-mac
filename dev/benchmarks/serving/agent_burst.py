@@ -1,7 +1,8 @@
-"""Measure streamed queue, first token and aggregate throughput for concurrent agent turns."""
+"""Measure streamed first token, per-stream rates and total throughput for concurrent turns."""
 
 import argparse
 import concurrent.futures
+import copy
 import json
 import math
 import re
@@ -26,6 +27,7 @@ def metrics(url):
                     "splash_requests_timed_out_total",
                     "splash_disk_written_bytes_total",
                     "splash_memory_pressure{",
+                    "splash_thermal_state{",
                 )
             )
         }
@@ -92,13 +94,14 @@ def request(args, lane, barrier, turn):
         end=time.monotonic(),
         ttft=1000 * (first - start),
         queue=latency["queue_to_start_ms"],
+        decode=latency.get("stream_tokens_per_second"),
         generated=usage["completion_tokens"],
         cached=usage["prompt_tokens_details"]["cached_tokens"],
         prompt=usage["prompt_tokens"],
     )
 
 
-def run(args, lanes, turn):
+def run(args, lanes, turn, phase="sweep"):
     before = metrics(args.url)
     barrier = threading.Barrier(lanes)
     with concurrent.futures.ThreadPoolExecutor(lanes) as pool:
@@ -112,6 +115,9 @@ def run(args, lanes, turn):
             batches[match[1]] = int(value - before[key])
     generated = sum(r["generated"] for r in rows)
 
+    decode = [r["decode"] for r in rows if r["decode"] is not None]
+    rates = [r["generated"] / (r["end"] - r["start"]) for r in rows]
+
     def count(snapshot, event):
         return int(snapshot[f"splash_requests_{event}_total"])
 
@@ -123,12 +129,39 @@ def run(args, lanes, turn):
     print(
         json.dumps(
             dict(
+                phase=phase,
                 lanes=lanes,
+                thermal=next(
+                    (
+                        key.split('"')[1]
+                        for key, value in after.items()
+                        if key.startswith('splash_thermal_state{state="') and value
+                    ),
+                    None,
+                ),
                 turn=turn,
                 seconds=round(elapsed, 3),
                 generated=generated,
                 other_requests=other,
                 tok_s=round(generated / elapsed, 2),
+                stream_decode_median=round(statistics.median(decode), 2)
+                if decode
+                else None,
+                stream_wall_median=round(statistics.median(rates), 2),
+                stream_wall_min=round(min(rates), 2),
+                streams=[
+                    dict(
+                        ttft_ms=round(r["ttft"], 2),
+                        generated=r["generated"],
+                        cached=r["cached"],
+                        prompt=r["prompt"],
+                        decode_tok_s=r["decode"],
+                        wall_tok_s=round(rate, 2),
+                    )
+                    for r, rate in zip(rows, rates)
+                ]
+                if args.details
+                else None,
                 ttft_ms=round(statistics.median(r["ttft"] for r in rows)),
                 p95_ms=round(
                     sorted(r["ttft"] for r in rows)[math.ceil(0.95 * lanes) - 1]
@@ -176,6 +209,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--salt", help="Fresh cache namespace without changing any prompt tokens"
     )
+    parser.add_argument(
+        "--details",
+        action="store_true",
+        help="Include per-stream measurements in client lane order.",
+    )
+    parser.add_argument(
+        "--paired",
+        action="store_true",
+        help="Prime two revisions per width, then alternate edited and cold controls. Requires a fresh --salt and at least three rounds.",
+    )
     args = parser.parse_args()
     if (
         min(args.lanes + [args.tokens, args.rounds]) < 1
@@ -184,6 +227,22 @@ if __name__ == "__main__":
         parser.error(
             "positive widths, tokens and rounds and nonnegative line counts required"
         )
-    for width in args.lanes:
+    if args.paired and (not args.salt or args.rounds < 3):
+        parser.error("--paired requires --salt and at least three rounds")
+    for index, width in enumerate(args.lanes):
         for turn in range(args.rounds):
-            run(args, width, turn)
+            if not args.paired:
+                run(args, width, turn)
+                continue
+            trial = copy.copy(args)
+            trial.salt = f"{args.salt}-same-{index}-{width}"
+            if turn < 2:
+                run(trial, width, turn, "prime")
+                continue
+            cold = copy.copy(trial)
+            cold.salt += f"-cold-{turn}"
+            pair = [(trial, "edit"), (cold, "cold")]
+            if turn % 2:
+                pair.reverse()
+            for case, phase in pair:
+                run(case, width, turn, phase)

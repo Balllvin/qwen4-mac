@@ -8,6 +8,7 @@ exec ./splash serve \
   --draft-model "$model/dflash2" --lora-adapter "$model/adapters/peft" \
   --offline --no-webui --host 127.0.0.1 --port "${PORT:-8097}" \
   --max-context 262144 --max-concurrent-requests "${LANES:-16}" \
+  --decode-share "${DECODE_SHARE:-0.5}" \
   --max-memory "${MAX_MEMORY:-32G}" --ple-memory "${PLE_MEMORY:-536870912}" \
   --kv-format nvfp4 --state-format fp32 --cached-states exact \
   --weights fast --activations bf16 --idle-release off \
