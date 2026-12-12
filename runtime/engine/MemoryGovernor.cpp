@@ -376,7 +376,14 @@ uint64_t MemoryGovernor::HostRule::deficitBytes(uint64_t refusedWaitingBytes, ui
   if (!measured_)
     return 0;
   const uint64_t lacking = saturatingSubtract(saturatingAdd(kHostMarginBytes, refusedWaitingBytes), headroom_);
-  return saturatingSubtract(lacking, returningBytes);
+  // macOS can warn even when the page estimate covers the margin. A
+  // refused start then waits behind the resident lane indefinitely as
+  // long as the warning lasts. Return a bounded slice of idle cache on
+  // each settled pass, only while a host refusal is holding up work.
+  const uint64_t relief = system_ == MemoryPressure::Warning && refusedWaitingBytes
+                              ? kHostMarginBytes / 2
+                              : 0;
+  return saturatingSubtract(std::max(lacking, relief), returningBytes);
 }
 
 void MemoryGovernor::sampleHostRule(const std::optional<HostMemory> &host) noexcept {

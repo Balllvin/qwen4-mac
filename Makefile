@@ -209,8 +209,8 @@ else
 $(LIB): $(PRODUCTION_KERNEL_SOURCES) $(KERNEL_HEADERS) dev/tools/bundle_metal_sources.py | $(BUILD)
 	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) dev/tools/bundle_metal_sources.py --root runtime --out-dir $(BUILD)/metal-sources --manifest $@ $(PRODUCTION_KERNEL_SOURCES)
 
-$(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
-	@echo "note: Xcode metal tool unavailable; skipping optional $@"
+$(HOST_STEP_LIB): $(HOST_STEP_SOURCE) dev/tools/bundle_metal_sources.py | $(BUILD)
+	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) dev/tools/bundle_metal_sources.py --root runtime --out-dir $(BUILD)/metal-sources --manifest $@ $(HOST_STEP_SOURCE)
 endif
 
 ENGINE_BUILD := $(BUILD)/engine

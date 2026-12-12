@@ -44,6 +44,10 @@ Measured end-to-end on a 20-core Apple M5 Pro (64 GB unified memory, `NVFP4` KV 
 | `Qwen4-35B-FP8` (resident experts, `--ple-memory 2G`, base) | 143.7 tok/s (`132.3` wall) | - | - | - | - |
 | `Qwen4-35B-FP8` + adapter (`--expert-memory 23G --ple-memory 1G`, `normal` pressure) | 75.6 code (`85.0` eng) / 56.6 open (`61.9` eng) | 2,194.6 tok/s | 152.8 tok/s | 234.9 tok/s | `C=5`: 147.7 code / 137.1 open (`C=12`: 259.8) |
 
+### Concurrent coding agents on a shared Mac
+
+For a 64 GiB M5 Pro with other applications running, start with [the agent launch script](scripts/serve-agents.sh). It keeps 262K context, NVFP4 KV, exact FP32 cached states and the adapter. It leaves more room for macOS by limiting the engine to 32 GiB and the PLE row cache to 512 MiB. See [the concurrent serving measurements](docs/agent-serving.md) for batch widths, cold and warm behavior, and how to reproduce the test.
+
 ## Quick Start
 
 Build `qwen4-mac` on macOS 26.4+ (Apple M3 or newer):

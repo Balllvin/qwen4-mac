@@ -1716,6 +1716,36 @@ void testWarningWithoutADeficitTakesNothing() {
           "macOS's warning without a deficit took cache");
 }
 
+// A measured surplus does not lift a system warning. Reclaim in paced
+// steps while a start is blocked, without admitting it into pressure.
+void testWarningWithARefusedStart() {
+  Fixture fixture(host(6 * kGiB, MemoryPressure::Warning));
+  TestSource cache("cache", &fixture.memory);
+  for (uint64_t key = 1; key <= 12; ++key)
+    cache.units.push_back(unit(key, 128 * kMiB));
+  fixture.memory.hold("cache", 1536 * kMiB);
+  fixture.ledger().addSource(cache);
+  static_cast<void>(fixture.governor->evaluate());
+  const ClaimId start = fixture.ledger().open(request(1, RequestPriority::Normal, ClaimClass::Start));
+  fixture.ledger().setHostRefusedWaiting(start, true);
+  require(fixture.allocate(start, 128 * kMiB).failure == metal::AllocationFailure::HostPressure,
+          "a warning allowed growth for a new lane");
+  uint64_t landing = 256 * kMiB;
+  fixture.ledger().setReturning([&] { return Returning{.landingBytes = landing}; },
+                                [](std::span<const uint64_t>) { return Returning{}; });
+  static_cast<void>(fixture.pass(1.0));
+  require(cache.taken.size() == 2, "warning relief ignored bytes already landing");
+  landing = 0;
+  static_cast<void>(fixture.pass(1.5));
+  require(cache.taken.size() == 2, "warning relief ran before the host settled");
+  static_cast<void>(fixture.pass(2.0));
+  require(cache.taken.size() == 6 && !fixture.governor->admits(ClaimClass::Start),
+          "warning relief did not pace reclaim or bypassed host admission");
+  fixture.ledger().close(start);
+  static_cast<void>(fixture.pass(3.0));
+  require(cache.taken.size() == 6, "warning relief continued after the refusal ended");
+}
+
 // The deficit counts what is landing: a pass frees only the rest.
 void testDeficitNetOfReturning() {
   // 512 MiB of headroom beside the cache's 800 MiB: a deficit of 512 MiB,
@@ -2730,6 +2760,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testCriticalTakesTheMarginASettledSecondInTheOrder", testCriticalTakesTheMarginASettledSecondInTheOrder},
       {"testCriticalTakesWhatItFindsWhateverLands", testCriticalTakesWhatItFindsWhateverLands},
       {"testWarningWithoutADeficitTakesNothing", testWarningWithoutADeficitTakesNothing},
+      {"testWarningWithARefusedStart", testWarningWithARefusedStart},
       {"testDeficitNetOfReturning", testDeficitNetOfReturning},
       {"testMissingTelemetryGivesNoCacheBack", testMissingTelemetryGivesNoCacheBack},
       {"testRerunWhileTheDeficitWaitsOnLandings", testRerunWhileTheDeficitWaitsOnLandings},

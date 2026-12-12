@@ -2023,7 +2023,10 @@ struct MetalBackend::Impl {
     // the backend's, created once and reused by every check, with a release
     // buffer whose counter starts at zero.
     HostStepSpin newHostStepSpin() {
-        if (!hostStepWait) hostStepWait = newPipeline(loadLibrary(device, hostStepLibraryPath), "host_step_wait");
+        if (!hostStepWait) {
+            const LibraryBundle bundle = loadLibraryBundle(device, hostStepLibraryPath);
+            hostStepWait = newPipeline(bundle.resolve("host_step_wait"), "host_step_wait");
+        }
         HostStepSpin spin;
         spin.pipeline = hostStepWait;
         spin.releases = newBuffer(kHostStepSeenOffset + 2 * sizeof(uint32_t), BufferStorage::Shared,

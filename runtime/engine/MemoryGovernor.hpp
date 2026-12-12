@@ -330,7 +330,8 @@ private:
                 bool reclaimShort) noexcept;
     [[nodiscard]] bool admits(ClaimClass cls, uint64_t bytes, bool hostExempt) const noexcept;
     // What the host lacks of M and of what the claims it refused wait for,
-    // beyond what is landing; nothing measured, nothing lacking.
+    // or the relief target for a waiting refusal under a system warning.
+    // Subtract what is landing. No measurement means no deficit.
     [[nodiscard]] uint64_t deficitBytes(uint64_t refusedWaitingBytes, uint64_t returningBytes) const noexcept;
     [[nodiscard]] bool constrained() const noexcept { return constrained_; }
     [[nodiscard]] MemoryPressure level() const noexcept { return system_; }
