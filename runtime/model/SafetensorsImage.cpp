@@ -257,14 +257,15 @@ public:
   // share in order (pleTableModules), back to back after their descriptor,
   // and the scale the checkpoint may state for every value of it (`scale`,
   // one F32 or BF16 value; none is 1): quantized modules as their format's
-  // native rows, which the gather reads as stored, so the scale must be 1
-  // (unitScale); or modules of E4M3 values, Model Optimizer's FP8 table of
-  // that per-tensor scale g (RadixArk's Qwen4-35B-A3B checkpoint's, of 128
-  // values a row, which no FP8 row of whole 256-value blocks holds), as the
-  // BF16 rows of g e4m3 that the gather of FP8 rows rounds them to, in BF16's
-  // form of 64-element blocks (TensorRows::float8RowBytes). With `stream`,
-  // rows that stream from the checkpoint instead (gguf::Image::streamedRows),
-  // the copies naming where each module's are.
+  // native rows or unquantized BF16 modules as stored, which the gather reads
+  // as stored, so the scale must be 1 (unitScale); or modules of E4M3 values,
+  // Model Optimizer's FP8 table of that per-tensor scale g (RadixArk's
+  // Qwen4-35B-A3B checkpoint's, of 128 values a row, which no FP8 row of whole
+  // 256-value blocks holds), as the BF16 rows of g e4m3 that the gather of FP8
+  // rows rounds them to, in BF16's form of 64-element blocks
+  // (TensorRows::float8RowBytes). With `stream`, rows that stream from the
+  // checkpoint instead (gguf::Image::streamedRows), the copies naming where
+  // each module's are.
   void table(const std::vector<std::string> &modules, const std::string &scale, uint64_t columns, bool stream) {
     if (modules.empty()) throw WeightStoreError("the checkpoint holds no table modules");
     std::vector<TensorRows> parts;
@@ -272,11 +273,12 @@ public:
       const SourceTensor &codes = checkpoint_.require(module + ".weight");
       if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
       parts.push_back(codes.dtype == "F8_E4M3" ? scaledFloat8Rows(module, codes.shape.front(), columns, scale)
+                      : codes.dtype == "BF16"  ? bf16TableRows(module, codes.shape.front(), columns)
                                                : requireQuantized(module, codes.shape.front(), columns));
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
     }
-    if (!parts.front().float8RowBytes) unitScale(scale);
+    if (std::ranges::any_of(parts, [](const TensorRows &part) { return !part.float8RowBytes; })) unitScale(scale);
     uint64_t rows = 0;
     for (const TensorRows &part : parts) rows += part.rows;
     const uint64_t rowBytes = parts.front().rowBytes;
@@ -289,6 +291,15 @@ public:
     if (stream)
       streamedRows_ = gguf::StreamedRows{modules.front(), 0, 0, rows, static_cast<uint32_t>(rowBytes),
                                          gguf_format_of(parts.front().type)};
+  }
+
+  TensorRows bf16TableRows(const std::string &module, uint64_t rows, uint64_t columns) const {
+    const SourceTensor &values = require(module + ".weight", {"BF16"}, {rows, columns});
+    unitScale(module + ".weight_scale");
+    const uint32_t format = quant_float16_form(GGUF_FMT_BF16, columns);
+    requireWholeBlocks(module, format, columns);
+    return this->rows(module, values, kQuantFormats[format].ggml_type, rows,
+                      ggufRowBytes(kQuantFormats[format], columns));
   }
 
   // A table module's E4M3 values [rows, columns] as the BF16 rows the writer
