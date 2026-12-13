@@ -3,14 +3,15 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
 
-**Apple Silicon Metal 4 inference engine and repeatable optimization toolkit tuned for Qwen4-35B-A3B (`FP8` / `NVFP4` / `GGUF` weights, native `NVFP4` KV cache, exact `--lora-adapter` QSA LoRA serving, `DFlash2` speculative decoding, and `16`-lane batching).**
+**Apple Silicon Metal 4 inference engine and repeatable optimization toolkit tuned for Qwen4-35B-A3B (`FP8` / `NVFP4` / `GGUF` weights, native `NVFP4` KV cache, per-request Multi-LoRA routing, native `BF16` PLE streaming, `DFlash2` speculative decoding, and `16`-lane batching).**
 
 > **Credits:** Built on Inco AI's [`incoai/splash`](https://github.com/incoai/splash) repository (Apache-2.0). Huge thanks to Inco AI for the original Splash Metal 4 engine, DFlash 2 architecture, and Apple Silicon kernel design.
 
 ## What `qwen4-mac` Adds Over Upstream `incoai/splash`
 
 - **Native `NVFP4` QSA KV cache (`--kv-format nvfp4`):** `E2M1` + per-16 `FP8 E4M3` KV storage with vectorized path commits, cutting attention KV RAM by `3.3x` vs `bf16` (`1.56 GiB` at 256K, `3.12 GiB` at 512K, `6.25 GiB` at 1M) and `1.7x` vs `int8`.
-- **Exact `--lora-adapter` serving:** Apply an exact `BF16` / `FP16` / `F32` PEFT QSA LoRA (`q_proj, k_proj, v_proj, o_proj`) at runtime alongside quantized `FP8`, `NVFP4`, or `GGUF` base weights without modifying base weights.
+- **Per-request Multi-LoRA routing (`--lora-adapters` / `--lora-adapter`):** Load multiple exact `BF16` / `FP16` / `F32` PEFT QSA LoRAs (`q_proj, k_proj, v_proj, o_proj`) alongside quantized `FP8`, `NVFP4`, or `GGUF` base weights and route per request via model suffix (`:base`, `:bscode`, `:hermes`, `:sun`). Each adapter slot gets a SHA-256 cache salt that isolates RAM and persistent SSD KV/state caches, and the scheduler buckets prefill and decode lanes by adapter round-robin.
+- **Native unquantized `BF16` PLE streaming:** `SafetensorsImage.cpp` streams unquantized `BF16` PLE table shards directly as `GGUF_FMT_BF1664` with `0` CPU FP8 dequantization, adding `+4.69 MiB` resident RAM under `--weights fast` with the `--ple-memory 512M` cap intact.
 - **Apple M5 Pro `FP8 E4M3`, `W4A16_NVFP4`, & wide-head kernels:** Register-lean native `W4A16_NVFP4` MoE kernels (`nvfp4_moe.metal`), `--weights fast` (`Q8_0` HyperConnection + `AF6_G64` dense/head), tuned `wideMatrixFallback` (`6 * cores`) + 48-row `gguf_float` tiling, `DFlashDraft` alternate-head warmup (zero mid-serve compiles), lower SRAM GDN decode kernels (`3`/`2` TGs/core), Stream-row HyperConnection norms, and specialized on-policy/QAT `DFlash2` (`v9`).
 - **`16`-lane concurrent batching (`--max-concurrent-requests 16`):** `AddressTable`-based per-lane bindings supporting up to `16` concurrent requests.
 - **Standalone optimization & release toolkit ([`pipeline/`](pipeline/README.md)):** Repeatable `BSD-1.0-Flash` curation/shaping, GRPO LoRA + MLX conversion, 3-pass `FP8` / `NVFP4` QAD, `DFlash2` distillation, and 3-repo Hugging Face publishing.
@@ -36,7 +37,7 @@ Measured end-to-end on a 20-core Apple M5 Pro (64 GB unified memory, `NVFP4` KV 
 
 | Configuration | `C=1` Decode | `4.4K` Prefill | `C=4` Agg Wall | `C=8` Agg Wall | `C=12` Agg Wall |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Qwen4-35B-NVFP4` + adapter (`--weights fast`, `v9` `dflash2`, `C=5`, `normal` pressure) | 190.1 greedy (`198.0` eng) / 158.7 code (`T=0.7`) / 108.8–119.5 open | 2,320.8 tok/s (`7.3K`: 2,398.9) | 273.7 code / 233.0 open | - | `C=5`: 333.9 greedy (`343.1` code `T=0.7`) / 260.4–268.2 open |
+| `Qwen4-35B-NVFP4` + adapter (`--weights fast`, `v9` `dflash2`, `C=5`, `normal` pressure) | 190.1 greedy (`198.0` eng) / 158.7 code (`T=0.7`) / 108.8-119.5 open | 2,320.8 tok/s (`7.3K`: 2,398.9) | 273.7 code / 233.0 open | - | `C=5`: 333.9 greedy (`343.1` code `T=0.7`) / 260.4-268.2 open |
 | `Qwen4-35B-NVFP4` base (no adapter, `C=5`, `normal` pressure) | 175.2 code (`185.7` eng) / 106.7 open | - | - | - | `C=5`: 318.5 code / 277.5 open |
 | `Qwen4-35B-NVFP4` + adapter baseline (`--weights auto`, `orig dflash2`, `C=5`) | 137.8 code / 89.5 open | - | 241.8 code / 209.0 open | - | `C=5`: 284.5 code / 220.5 open |
 | `Qwen4-35B-NVFP4` + adapter (`--ple-memory 1G --max-concurrent-requests 16`, `normal` pressure) | 123.0 tok/s warm (`169.4` peak) | 1,765.4 tok/s | 242.3 tok/s | 329.2 tok/s | 357.0 tok/s (`C=16`: 436.9) |
@@ -47,6 +48,25 @@ Measured end-to-end on a 20-core Apple M5 Pro (64 GB unified memory, `NVFP4` KV 
 ### Concurrent coding agents on a shared Mac
 
 For a 64 GiB M5 Pro with other applications running, start with [the agent launch script](scripts/serve-agents.sh). It keeps 262K context, NVFP4 KV, exact FP32 cached states and the adapter. It leaves more room for macOS by limiting the engine to 32 GiB and the PLE row cache to 512 MiB. See [the concurrent serving measurements](docs/agent-serving.md) for batch widths, cold and warm behavior, and how to reproduce the test.
+
+### Native BF16 PLE vs FP8 PLE (64-Task Hard v2 A/B)
+
+`SafetensorsImage.cpp` streams unquantized `BF16` PLE shards directly as `GGUF_FMT_BF1664` with `0` CPU FP8 dequantization. Under `--weights fast` and `--ple-memory 512M`, switching from `FP8` PLE to native `BF16` PLE adds `+4.69 MiB` resident RAM (`25 GiB` total footprint) while keeping decode at `128.6-132.3 tok/s` with `DFlash2`.
+
+We ran an A/B evaluation on a 64-task Hard v2 institutional suite to test whether removing PLE quantization improves hard-task accuracy:
+
+| Metric | `FP8` PLE | Native `BF16` PLE | Delta |
+| --- | ---: | ---: | ---: |
+| Avg Rubric (64 tasks) | `0.6296` | `0.6319` | `+0.0023` (statistically flat) |
+| Strict Pass (64 tasks) | `21/64` (`32.8%`) | `19/64` (`29.7%`) | `-2` (`+5` wins / `-7` regressions) |
+| `genui_hard` rubric | - | - | `+0.090` |
+| `agent_routing_hard` rubric | - | - | `+0.054` |
+| `legal_coding_hard` rubric | - | - | `+0.034` |
+| 64-task wall clock | `449.5s` | `541.4s` | `+20.4%` |
+| Resident RAM (`--weights fast`, `--ple-memory 512M`) | baseline | `+4.69 MiB` | `25 GiB` total |
+| Decode speed (`DFlash2`) | `128.6-132.3 tok/s` | `128.6-132.3 tok/s` | flat |
+
+Native `BF16` PLE costs almost nothing in RAM and nudges rubric scores up on detail-heavy GenUI, agent routing, and legal/coding tasks. That upside does not turn into a broad strict-pass gain. Strict passes dropped by 2 (`+5` wins vs `-7` regressions), suite wall time grew by `+20.4%`, and repetition loops on hard finance and accounting prompts stayed intact. For accuracy gains on this model, harness RL LoRA adapters matter far more than PLE precision.
 
 ## Quick Start
 
@@ -72,6 +92,32 @@ Serve `Qwen4-35B-NVFP4` locally with `NVFP4` KV cache, optional `--lora-adapter`
 ```
 
 `python3 -m install.launcher serve` accepts the same flags (pass `--weights fast` for `NVFP4` speed using `Q8_0` HyperConnection + `AF6_G64` dense/head while keeping on-disk safetensors pure `W4A16_NVFP4`, or `--weights original` for exact stored layout; for `Qwen4-35B-FP8` on `64 GB` Macs with concurrency, pass `--expert-memory 23G --max-concurrent-requests 12` to maintain `normal` memory pressure). Omit `--lora-adapter` to serve base weights alone; `qwen4-mac` always requires a DFlash2 draft (omit `--draft-model` only if `RadixArk/Qwen4-35B-A3B-Dflash2` is already cached).
+
+### Per-Request Multi-LoRA Routing
+
+Pass `--lora-adapters` with comma-separated `name=DIR` pairs to serve multiple adapters from one base weight image:
+
+```bash
+./splash serve \
+  --model local/Qwen4-35B-NVFP4 \
+  --model-dir ~/models/Qwen4-35B-NVFP4 \
+  --draft-model ~/models/Qwen4-35B-NVFP4/dflash2 \
+  --lora-adapter ~/models/Qwen4-35B-NVFP4/adapters/peft \
+  --lora-adapters bscode=~/models/Qwen4-35B-NVFP4/adapters/peft,hermes=~/models/adapters/hermes \
+  --offline --host 127.0.0.1 --port 8097 \
+  --max-context 262144 --ple-memory 512M --kv-format nvfp4 --max-concurrent-requests 5 \
+  --state-format fp32 --cached-states exact --activations bf16 --weights fast \
+  --persistent-cache --cache-dir ~/.bs/kv-cache-splash --max-cache-disk 32G
+```
+
+Select an adapter per request by appending a suffix to `"model"` in OpenAI Chat, Responses, Completions, or Anthropic Messages:
+
+- `local/Qwen4-35B-NVFP4` uses the default adapter from `--lora-adapter` (or base weights if omitted).
+- `local/Qwen4-35B-NVFP4:base` disables LoRA and runs base weights.
+- `local/Qwen4-35B-NVFP4:bscode` routes to the `bscode` adapter.
+- `local/Qwen4-35B-NVFP4:hermes` (or `:sun`, automatically aliased when `hermes` is configured) routes to the `hermes` adapter.
+
+Each loaded adapter gets a 128-bit cache salt derived from its SHA-256 manifest and weights digest, so RAM prefix blocks and persistent SSD KV caches stay isolated across adapters while keeping per-user `cache_salt` isolation intact. When mixed-adapter requests arrive together, the scheduler buckets prefill and decode lanes by adapter ID and alternates across adapter buckets round-robin.
 
 For upstream `incoai/splash` desktop builds (`Splash.dmg` / Homebrew) and non-Qwen4 models:
 
@@ -134,6 +180,7 @@ Reasoning follows the model's default. In Chat, use `"reasoning_effort": "none"`
 | Option | Purpose |
 | --- | --- |
 | `--lora-adapter DIR` | Apply an exact `BF16`/`FP16`/`F32` PEFT QSA LoRA alongside `FP8`/`NVFP4`/`GGUF` weights. |
+| `--lora-adapters bscode=DIR1,hermes=DIR2` | Load multiple named PEFT QSA LoRAs for per-request `:base` / `:<name>` routing (`:sun` aliases `:hermes`) with SHA-256 RAM and persistent SSD KV-cache isolation. |
 | `--draft-model DIR` | Use a local `DFlash2` speculative drafter directory (e.g. `~/models/Qwen4-35B-FP8/dflash2`). |
 | `--kv-format nvfp4` | Use native `NVFP4` KV cache (`3.3x` smaller than `bf16`; choices: `nvfp4`, `int8`, `bf16`). |
 | `--ple-memory 2G` | Stream the PLE n-gram table from SSD via a bounded host row cache (`off` loads full table). |
