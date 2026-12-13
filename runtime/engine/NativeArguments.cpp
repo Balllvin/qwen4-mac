@@ -128,7 +128,12 @@ void parseLoraAdaptersArg(std::string_view value,
     if (lower == "base")
       throw UsageError("--lora-adapters cannot register reserved adapter name 'base'");
     for (const auto &[existing, _] : out) {
-      if (existing == name)
+      std::string existingLower(existing.size(), '\0');
+      for (size_t i = 0; i < existing.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(existing[i]);
+        existingLower[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+      }
+      if (existingLower == lower)
         throw UsageError("--lora-adapters duplicate adapter name: " + std::string(name));
     }
     out.emplace_back(std::string(name), std::filesystem::absolute(std::filesystem::path(path)));

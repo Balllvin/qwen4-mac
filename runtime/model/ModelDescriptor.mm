@@ -1186,17 +1186,24 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
 
 namespace {
 
+std::string lowercaseAscii(std::string_view text) {
+  std::string lower(text.size(), '\0');
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    lower[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+  }
+  return lower;
+}
+
 bool validLoraAdapterName(std::string_view name) noexcept {
   if (name.empty()) return false;
-  std::string lower(name.size(), '\0');
   for (size_t i = 0; i < name.size(); ++i) {
     const unsigned char c = static_cast<unsigned char>(name[i]);
     const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     if (i == 0 && !alnum) return false;
     if (!alnum && c != '_' && c != '-' && c != '.') return false;
-    lower[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
   }
-  return lower != "base";
+  return lowercaseAscii(name) != "base";
 }
 
 std::filesystem::path normalizedAdapterPath(const std::filesystem::path &path) {
@@ -1239,13 +1246,14 @@ ModelDescriptor withLoraAdapters(
 
     std::vector<std::pair<std::string, std::filesystem::path>> entries;
     entries.reserve(namedAdapters.size() + (defaultAdapter ? 1 : 0));
-    std::vector<std::string> seenNames;
+    std::vector<std::string> seenLowerNames;
     for (const auto &[name, directory] : namedAdapters) {
       if (!validLoraAdapterName(name))
         throw std::invalid_argument("invalid LoRA adapter name: " + name);
-      if (std::find(seenNames.begin(), seenNames.end(), name) != seenNames.end())
+      const std::string lower = lowercaseAscii(name);
+      if (std::find(seenLowerNames.begin(), seenLowerNames.end(), lower) != seenLowerNames.end())
         throw std::invalid_argument("duplicate LoRA adapter name: " + name);
-      seenNames.push_back(name);
+      seenLowerNames.push_back(lower);
       entries.emplace_back(name, std::filesystem::absolute(directory));
     }
 
@@ -1261,7 +1269,7 @@ ModelDescriptor withLoraAdapters(
       }
       if (!defaultId) {
         std::string defaultName = "default";
-        while (std::find(seenNames.begin(), seenNames.end(), defaultName) != seenNames.end())
+        while (std::find(seenLowerNames.begin(), seenLowerNames.end(), defaultName) != seenLowerNames.end())
           defaultName = "_" + defaultName;
         entries.emplace_back(std::move(defaultName), defaultAbs);
         defaultId = static_cast<uint32_t>(entries.size());

@@ -307,13 +307,14 @@ def parse_lora_adapters(value):
                 f"invalid LoRA adapter name {name!r}: must start with a letter or "
                 "digit and contain only letters, digits, '_', '-', or '.'"
             )
-        if name.lower() == "base":
+        lower = name.lower()
+        if lower == "base":
             raise argparse.ArgumentTypeError(
                 "LoRA adapter name 'base' is reserved for base weights"
             )
-        if name in seen:
+        if lower in seen:
             raise argparse.ArgumentTypeError(f"duplicate LoRA adapter name {name!r}")
-        seen.add(name)
+        seen.add(lower)
         entries.append((name, parse_lora_adapter(source)))
     return tuple(entries)
 

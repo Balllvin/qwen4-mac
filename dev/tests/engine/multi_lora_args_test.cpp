@@ -108,12 +108,49 @@ void testNativeArgumentsAndDescriptor(const std::filesystem::path &modelConfigs)
   for (const std::string &bad :
        std::vector<std::string>{"", "bscode", "=" + bsDir.string(), "bscode=",
                                 "base=" + bsDir.string(), "BASE=" + bsDir.string(),
+                                "Base=" + bsDir.string(),
                                 "-bad=" + bsDir.string(),
-                                "a=" + bsDir.string() + ",a=" + hermesDir.string()}) {
+                                "a=" + bsDir.string() + ",a=" + hermesDir.string(),
+                                "Smaug=" + bsDir.string() + ",smaug=" + hermesDir.string(),
+                                "bscode=" + bsDir.string() + ",BsCode=" + hermesDir.string()}) {
     auto cmd = base;
     cmd.insert(cmd.end(), {"--lora-adapters", bad});
     rejects([&] { static_cast<void>(parseCmd(cmd)); }, "--lora-adapters",
             "invalid --lora-adapters: " + bad);
+  }
+
+  {
+    auto cmd = base;
+    cmd.insert(cmd.end(),
+               {"--lora-adapters", "Smaug=" + bsDir.string(), "--lora-adapters",
+                "smaug=" + hermesDir.string()});
+    rejects([&] { static_cast<void>(parseCmd(cmd)); }, "--lora-adapters",
+            "case-colliding --lora-adapters across flags");
+  }
+
+  {
+    auto cmd = base;
+    cmd.insert(cmd.end(),
+               {"--lora-adapter", extraDir.string(), "--lora-adapters",
+                "Default=" + bsDir.string()});
+    const NativeArguments parsed = parseCmd(cmd);
+    require(parsed.model.loraAdapters.size() == 2, "Default + distinct --lora-adapter loads 2");
+    require(parsed.model.loraAdapters[0].name == "Default", "slot 1 keeps Default");
+    require(parsed.model.loraAdapters[1].name == "_default",
+            "appended default name avoids case-insensitive collision with Default");
+  }
+
+  {
+    const model::ModelDescriptor baseDescriptor = model::inspectModelRoot(modelDir.path());
+    const std::vector<std::pair<std::string, std::filesystem::path>> colliding{
+        {"Smaug", bsDir}, {"smaug", hermesDir}};
+    rejects([&] { static_cast<void>(model::withLoraAdapters(baseDescriptor, colliding, std::nullopt)); },
+            "duplicate LoRA adapter name",
+            "ModelDescriptor::withLoraAdapters rejects case-colliding names");
+    const std::vector<std::pair<std::string, std::filesystem::path>> reserved{{"Base", bsDir}};
+    rejects([&] { static_cast<void>(model::withLoraAdapters(baseDescriptor, reserved, std::nullopt)); },
+            "invalid LoRA adapter name",
+            "ModelDescriptor::withLoraAdapters rejects case-insensitive base");
   }
 }
 

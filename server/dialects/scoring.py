@@ -543,13 +543,17 @@ def post_judgments(exchange, body, deadline):
     exchange.submit(job)
     result = await_done(exchange, job)
     exchange.send_json(
-        200, judgment_response(app.response_model, body, job, result, prompt_sha256)
+        200,
+        judgment_response(
+            job.response_model or app.response_model, body, job, result, prompt_sha256
+        ),
     )
 
 
 def post_systemone(exchange, body, deadline):
     answers = {}
     input_tokens = 0
+    response_model = None
     entries = prepare_systemone(
         exchange.app,
         body,
@@ -560,16 +564,20 @@ def post_systemone(exchange, body, deadline):
         if job is None:
             answers[qid] = deterministic_answer(spec)
             continue
+        if response_model is None and job.response_model is not None:
+            response_model = job.response_model
         # One admitted job per HTTP request preserves the existing
         # queue bound and lets later questions reuse the state prefix.
         exchange.submit(job)
         result = await_done(exchange, job)
         input_tokens += result.prompt_tokens
         answers[qid] = systemone_answer(spec, softmax(list(result.option_logits)))
+    if response_model is None:
+        _, response_model = exchange.app.resolve_model(body)
     exchange.send_json(
         200,
         {
-            "model": exchange.app.response_model,
+            "model": response_model or exchange.app.response_model,
             "answers": answers,
             "usage": {"input_tokens": input_tokens, "output_tokens": 0},
         },
@@ -634,7 +642,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
     )
     if unknown:
         raise APIError(400, f"unsupported fields: {', '.join(unknown)}")
-    app.check_model(body)
+    lora_adapter_id, response_model = app.resolve_model(body)
     try:
         validate_row(body)
     except ValueError as error:
@@ -658,7 +666,15 @@ def prepare_judgment(app, body, *, deadline, disconnected):
             "judgment",
         )
         checkpoint()
-        job = app.score_job(tokens, slots, deadline, priority, cache_salt)
+        job = app.score_job(
+            tokens,
+            slots,
+            deadline,
+            priority,
+            cache_salt,
+            lora_adapter_id=lora_adapter_id,
+            response_model=response_model,
+        )
     return job, digest(prompt)
 
 
@@ -667,12 +683,19 @@ def prepare_systemone(app, body, *, deadline, disconnected):
     spec answers without the model."""
     details = []
     model = body.get("model")
+    lora_adapter_id = app.default_lora_adapter_id
+    response_model = app.response_model
     if not isinstance(model, str) or not model:
         details.append(field_error(["model"], "field required", "missing"))
-    elif not app.accepts_model(model):
-        details.append(
-            field_error(["model"], f"model {model} is not served by this endpoint")
-        )
+    else:
+        try:
+            lora_adapter_id, response_model = app.resolve_model(body)
+        except APIError as error:
+            if error.status == 400:
+                raise
+            details.append(
+                field_error(["model"], f"model {model} is not served by this endpoint")
+            )
     state, specs, question_details = validate_systemone(body)
     details.extend(question_details)
     try:
@@ -736,7 +759,15 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                 (
                     qid,
                     spec,
-                    app.score_job(tokens, slot_ids, deadline, priority, cache_salt),
+                    app.score_job(
+                        tokens,
+                        slot_ids,
+                        deadline,
+                        priority,
+                        cache_salt,
+                        lora_adapter_id=lora_adapter_id,
+                        response_model=response_model,
+                    ),
                 )
             )
     return jobs

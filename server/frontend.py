@@ -250,7 +250,14 @@ class Frontend:
         self.lora_adapter_ids = {}
         exposed_suffixes = []
         resolved_slots = []
+        seen_lower_names = set()
         for idx, (adapter_name, adapter_path) in enumerate(lora_adapters, start=1):
+            lower_name = adapter_name.lower()
+            if lower_name == "base":
+                raise ValueError("LoRA adapter name 'base' is reserved for base weights")
+            if lower_name in seen_lower_names:
+                raise ValueError(f"duplicate LoRA adapter name {adapter_name!r}")
+            seen_lower_names.add(lower_name)
             self.lora_adapter_ids[adapter_name] = idx
             exposed_suffixes.append(adapter_name)
             resolved_slots.append((idx, Path(adapter_path).expanduser().resolve()))
@@ -267,7 +274,7 @@ class Frontend:
         self.has_lora_adapters = bool(resolved_slots or default_adapter_id)
         if self.has_lora_adapters:
             self.lora_adapter_ids["base"] = 0
-            if "hermes" in self.lora_adapter_ids and "sun" not in self.lora_adapter_ids:
+            if "hermes" in self.lora_adapter_ids and "sun" not in seen_lower_names:
                 self.lora_adapter_ids["sun"] = self.lora_adapter_ids["hermes"]
                 exposed_suffixes.append("sun")
             self.exposed_lora_suffixes = ("base", *exposed_suffixes)
@@ -676,7 +683,16 @@ class Frontend:
             remaining_request_time(deadline)
             return tokens
 
-    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt):
+    def score_job(
+        self,
+        prompt_tokens,
+        slot_ids,
+        deadline,
+        priority,
+        cache_salt,
+        lora_adapter_id: int = 0,
+        response_model: str | None = None,
+    ):
         """A job that reads the logits of `slot_ids` where the prompt ends and
         generates nothing: what a scoring API submits."""
         return Job(
@@ -690,6 +706,8 @@ class Frontend:
             score_tokens=tuple(slot_ids),
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
+            lora_adapter_id=lora_adapter_id,
+            response_model=response_model,
         )
 
     def apply_template(self, body, *, deadline):

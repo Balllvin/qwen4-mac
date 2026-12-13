@@ -150,15 +150,20 @@ class _RecordingRuntime:
         call = _RecordingCall(req_id, generation_request, on_event, on_complete)
 
         def run():
+            scoring_request = bool(frame.score_tokens)
             done = wire.DoneEvent(
                 request_id=req_id,
                 reason=wire.FinishReason.STOP,
                 prompt_tokens=len(frame.prompt_tokens),
-                completion_tokens=2,
+                completion_tokens=0 if scoring_request else 2,
                 prefill_micros=100,
                 decode_micros=100,
                 wall_micros=200,
-                option_logits=(),
+                option_logits=tuple(
+                    1.0 - 0.5 * i for i in range(len(frame.score_tokens))
+                )
+                if scoring_request
+                else (),
                 deduplicated_tokens=0,
                 drafted_tokens=0,
                 accepted_draft_tokens=0,
@@ -179,14 +184,15 @@ class _RecordingRuntime:
                         reuse_end_tokens=0,
                     ),
                 )
-                on_event(
-                    call,
-                    wire.TokensEvent(
-                        request_id=req_id,
-                        sequence_offset=0,
-                        tokens=(111, 107),
-                    ),
-                )
+                if not scoring_request:
+                    on_event(
+                        call,
+                        wire.TokensEvent(
+                            request_id=req_id,
+                            sequence_offset=0,
+                            tokens=(111, 107),
+                        ),
+                    )
                 on_event(call, done)
             call._result = done
             call._done = True
@@ -296,9 +302,12 @@ class MultiLoraArgParsingTests(unittest.TestCase):
                 "bscode=",
                 f"base={bs}",
                 f"BASE={bs}",
+                f"Base={bs}",
                 f"-bad={bs}",
                 f"bad name={bs}",
                 f"a={bs},a={bs}",
+                f"Smaug={bs},smaug={bs}",
+                f"bscode={bs},BsCode={bs}",
                 "a=/nonexistent/folder/path",
             )
             for raw in bad_cases:
@@ -470,6 +479,117 @@ class MultiLoraRoutingAndModelsTests(unittest.TestCase):
         status, _, raw = h.request("POST", "/v1/completions", {"model": "local/Qwen4-35B-NVFP4:base", "prompt": "hi"})
         self.assertEqual(status, 200)
         self.assertEqual(h.runtime.requests[-1].lora_adapter_id, 0)
+
+    def test_frontend_rejects_case_colliding_and_reserved_adapter_names(self):
+        for bad_adapters in (
+            (("Smaug", self.bs_dir), ("smaug", self.hermes_dir)),
+            (("Base", self.bs_dir),),
+            (("BASE", self.bs_dir),),
+        ):
+            with self.subTest(lora_adapters=bad_adapters):
+                with self.assertRaises(ValueError):
+                    self._start(lora_adapters=bad_adapters)
+
+    def test_scoring_endpoints_route_lora_adapters_and_report_model(self):
+        h = self._start(
+            lora_adapters=(("bscode", self.bs_dir), ("hermes", self.hermes_dir)),
+            default_lora_adapter=self.bs_dir,
+        )
+        cases = [
+            ("local/Qwen4-35B-NVFP4", 1, "local/Qwen4-35B-NVFP4"),
+            ("local/Qwen4-35B-NVFP4:base", 0, "local/Qwen4-35B-NVFP4:base"),
+            ("local/Qwen4-35B-NVFP4:bscode", 1, "local/Qwen4-35B-NVFP4:bscode"),
+            ("local/Qwen4-35B-NVFP4:hermes", 2, "local/Qwen4-35B-NVFP4:hermes"),
+            ("local/Qwen4-35B-NVFP4:sun", 2, "local/Qwen4-35B-NVFP4:sun"),
+        ]
+        for req_model, expected_slot, expected_model in cases:
+            with self.subTest(endpoint="/v1/judgments", model=req_model):
+                before = len(h.runtime.requests)
+                status, _, raw = h.request(
+                    "POST",
+                    "/v1/judgments",
+                    {
+                        "id": "j-1",
+                        "model": req_model,
+                        "state": "Evidence text",
+                        "question": "Is it supported?",
+                        "options": [
+                            {"id": "yes", "description": "Yes"},
+                            {"id": "no", "description": "No"},
+                        ],
+                    },
+                )
+                self.assertEqual(status, 200, raw.decode())
+                payload = json.loads(raw)
+                self.assertEqual(payload["model"]["id"], expected_model)
+                self.assertEqual(len(h.runtime.requests), before + 1)
+                self.assertEqual(h.runtime.requests[-1].lora_adapter_id, expected_slot)
+
+            with self.subTest(endpoint="/v1/systemone", model=req_model):
+                before = len(h.runtime.requests)
+                status, _, raw = h.request(
+                    "POST",
+                    "/v1/systemone",
+                    {
+                        "model": req_model,
+                        "state": "Evidence text",
+                        "questions": {"supported": {"type": "noul"}},
+                    },
+                )
+                self.assertEqual(status, 200, raw.decode())
+                payload = json.loads(raw)
+                self.assertEqual(payload["model"], expected_model)
+                self.assertEqual(len(h.runtime.requests), before + 1)
+                self.assertEqual(h.runtime.requests[-1].lora_adapter_id, expected_slot)
+
+        # Deterministic-only /v1/systemone still reports adapter-qualified model.
+        before = len(h.runtime.requests)
+        status, _, raw = h.request(
+            "POST",
+            "/v1/systemone",
+            {
+                "model": "local/Qwen4-35B-NVFP4:hermes",
+                "state": [],
+                "questions": {"only": {"type": "choice", "criteria": {"one": None}}},
+            },
+        )
+        self.assertEqual(status, 200, raw.decode())
+        self.assertEqual(json.loads(raw)["model"], "local/Qwen4-35B-NVFP4:hermes")
+        self.assertEqual(len(h.runtime.requests), before)
+
+        # Unknown adapter suffix is rejected with HTTP 400 on both scoring endpoints.
+        for endpoint, body in (
+            (
+                "/v1/judgments",
+                {
+                    "id": "j-bad",
+                    "model": "local/Qwen4-35B-NVFP4:nonexistent",
+                    "state": "Evidence text",
+                    "question": "Is it supported?",
+                    "options": [
+                        {"id": "yes", "description": "Yes"},
+                        {"id": "no", "description": "No"},
+                    ],
+                },
+            ),
+            (
+                "/v1/systemone",
+                {
+                    "model": "local/Qwen4-35B-NVFP4:nonexistent",
+                    "state": "Evidence text",
+                    "questions": {"supported": {"type": "noul"}},
+                },
+            ),
+        ):
+            with self.subTest(endpoint=endpoint, model="nonexistent"):
+                before = len(h.runtime.requests)
+                status, _, raw = h.request("POST", endpoint, body)
+                self.assertEqual(status, 400, raw.decode())
+                err = json.loads(raw)["error"]
+                self.assertIn("nonexistent", err["message"])
+                self.assertIn("bscode", err["message"])
+                self.assertIn("hermes", err["message"])
+                self.assertEqual(len(h.runtime.requests), before)
 
 
 if __name__ == "__main__":
