@@ -40,6 +40,7 @@ REQUEST_FIELDS = (
     "thinking_end_count",
     "thinking_also_ends",
     "head_tokens",
+    "lora_adapter_id",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -72,6 +73,7 @@ def example_request():
         constraint=p.ConstraintMode.TOKEN_MASK,
         generation_prompt_tokens=2,
         head_tokens=2,
+        lora_adapter_id=2,
         cache_salt=0x00112233445566778899AABBCCDDEEFF,
         thinking_budget=p.ThinkingBudget(4096, (198, 248069), 248058),
     )
@@ -566,6 +568,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 len(request.thinking_budget.end),
                 request.thinking_budget.also_ends,
                 request.head_tokens,
+                request.lora_adapter_id,
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.

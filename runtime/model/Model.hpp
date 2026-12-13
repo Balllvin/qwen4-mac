@@ -172,6 +172,8 @@ struct ModelRequest final {
   // before it are neither staged nor encoded; their spans still place
   // rotary positions.
   uint32_t restoredTokens = 0;
+  // Runtime LoRA adapter slot: 0 = base (no LoRA), 1..N = loaded adapters.
+  uint32_t loraAdapterId = 0;
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per

@@ -76,7 +76,8 @@ constexpr size_t flags = generationPrompt + 4;
 constexpr size_t cacheSalt = flags + 4;
 constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
-static_assert(headTokens + 4 == kRequestFixedBytes);
+constexpr size_t loraAdapterId = headTokens + 4;
+static_assert(loraAdapterId + 4 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -181,6 +182,7 @@ RequestFrame exampleRequest() {
   request.constraint = ConstraintMode::TokenMask;
   request.generationPromptTokens = 2;
   request.headTokens = 2;
+  request.loraAdapterId = 2;
   request.cacheSalt = {0x8899aabbccddeeffULL, 0x0011223344556677ULL};
   request.thinkingBudget = ThinkingBudget{4096, {198, 248069}, 248058};
   return request;

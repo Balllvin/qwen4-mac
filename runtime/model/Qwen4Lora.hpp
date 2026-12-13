@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,13 +23,15 @@ inline constexpr std::string_view kLoraAdapterWeights = "adapter_model.safetenso
 class Qwen4LoraFiles final {
 public:
   Qwen4LoraFiles(metal::MetalBackend &backend, WeightImages &images,
-                 const std::filesystem::path &directory, const Qwen4ExpLayout &layout);
+                 const std::filesystem::path &directory, const Qwen4ExpLayout &layout,
+                 std::string imagePrefix = "lora/");
   [[nodiscard]] WeightFile open();
 
 private:
   struct Planned;
   metal::MetalBackend &backend_;
   WeightImages &images_;
+  std::string imagePrefix_;
   std::shared_ptr<Planned> planned_;
 };
 

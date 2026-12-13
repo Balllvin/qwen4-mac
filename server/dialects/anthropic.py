@@ -598,7 +598,7 @@ def complete(exchange, job, *, omitted):
     exchange.send_json(
         200,
         message_response(
-            app.response_model,
+            job.response_model or app.response_model,
             job,
             blocks,
             result,
@@ -626,7 +626,7 @@ def stream(exchange, job, *, omitted):
                     "id": f"msg_{job.public_id}",
                     "type": "message",
                     "role": "assistant",
-                    "model": app.response_model,
+                    "model": job.response_model or app.response_model,
                     "content": [],
                     "stop_reason": None,
                     "stop_sequence": None,

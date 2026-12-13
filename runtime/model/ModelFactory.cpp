@@ -74,11 +74,18 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const Mod
 }
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
-  std::optional<Qwen4LoraFiles> lora;
-  if (descriptor.loraAdapter) lora.emplace(backend, images, *descriptor.loraAdapter, layout);
+  std::vector<Qwen4LoraFiles> loras;
+  loras.reserve(descriptor.loraAdapters.size());
+  const bool singleLegacy = descriptor.loraAdapters.size() == 1 &&
+                            descriptor.defaultLoraAdapterId == 1 &&
+                            descriptor.loraAdapters[0].name == "default";
+  for (const auto &entry : descriptor.loraAdapters) {
+    const std::string prefix = singleLegacy ? "lora/" : ("lora/" + entry.name + "/");
+    loras.emplace_back(backend, images, entry.directory, layout, prefix);
+  }
   std::optional<Qwen4LoopFiles> adapter;
   if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
-  return loadQwen4ExpWeights(backend, layout, files, lora ? &*lora : nullptr, adapter ? &*adapter : nullptr);
+  return loadQwen4ExpWeights(backend, layout, files, loras, adapter ? &*adapter : nullptr);
 }
 
 } // namespace

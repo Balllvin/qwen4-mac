@@ -84,6 +84,10 @@ struct EngineConfig final {
   // prompt cannot fit together spills, or else is refused at once
   // (Engine::imagesFit); none checks nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
+  // Per-slot LoRA adapter cache salts: empty when no LoRA adapters are loaded
+  // (only adapter 0 allowed, cacheSalt unchanged); otherwise index 0 is base
+  // and 1..N are the loaded adapters' fingerprint-derived salts.
+  std::vector<CacheSalt> loraAdapterSalts;
 };
 
 // What a request fails with once it has waited the resource wait limit for

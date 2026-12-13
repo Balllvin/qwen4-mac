@@ -279,8 +279,47 @@ def parse_loop_adapter(value):
     return _parse_hub_adapter(value, LOOP_ADAPTER_FILES[0], HubLoopAdapter)
 
 
+LORA_ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 def parse_lora_adapter(value):
     return _parse_hub_adapter(value, LORA_ADAPTER_FILES[0], HubLoraAdapter)
+
+
+def parse_lora_adapters(value):
+    if not isinstance(value, str) or not value.strip():
+        raise argparse.ArgumentTypeError(
+            "must be comma-separated NAME=FOLDER entries"
+        )
+    entries = []
+    seen = set()
+    for raw in value.split(","):
+        item = raw.strip()
+        if not item or "=" not in item:
+            raise argparse.ArgumentTypeError(
+                "each entry must have the form NAME=FOLDER or NAME=OWNER/REPO:FOLDER"
+            )
+        name, source = item.split("=", 1)
+        name = name.strip()
+        source = source.strip()
+        if not LORA_ADAPTER_NAME_RE.fullmatch(name):
+            raise argparse.ArgumentTypeError(
+                f"invalid LoRA adapter name {name!r}: must start with a letter or "
+                "digit and contain only letters, digits, '_', '-', or '.'"
+            )
+        if name.lower() == "base":
+            raise argparse.ArgumentTypeError(
+                "LoRA adapter name 'base' is reserved for base weights"
+            )
+        if name in seen:
+            raise argparse.ArgumentTypeError(f"duplicate LoRA adapter name {name!r}")
+        seen.add(name)
+        entries.append((name, parse_lora_adapter(source)))
+    return tuple(entries)
+
+
+def format_lora_adapters(entries):
+    return ",".join(f"{name}={source}" for name, source in entries)
 
 
 def parse_chat_template_file(value):
@@ -1125,9 +1164,23 @@ SERVE_OPTIONS = (
             help="a Qwen4 PEFT LoRA adapter's folder (adapter_config.json and "
             "adapter_model.safetensors), local or of a Hub repository as "
             "OWNER/REPO:FOLDER, applied at exact precision over QSA "
-            "attention projections (default: none)",
+            "attention projections as the default adapter (default: none)",
         ),
         engine=EngineArgument("--lora-adapter"),
+    ),
+    ServeOption(
+        "--lora-adapters",
+        "requests",
+        dict(
+            type=parse_lora_adapters,
+            default=(),
+            metavar="NAME=FOLDER[,...]",
+            help="named Qwen4 PEFT LoRA adapters as comma-separated NAME=FOLDER "
+            "or NAME=OWNER/REPO:FOLDER pairs, selectable per request via "
+            "MODEL:NAME (and MODEL:base for base weights; default: none)",
+        ),
+        text=format_lora_adapters,
+        engine=EngineArgument("--lora-adapters", text=format_lora_adapters),
     ),
     ServeOption(
         "--verify-rows",

@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -70,8 +72,16 @@ struct ModelDescriptor final {
   // The folder of a looped Qwen4's adapter (withLoopAdapter), whose loop its
   // target's layout runs.
   std::optional<std::filesystem::path> loopAdapter;
-  // The folder of a Qwen4 QSA PEFT LoRA adapter (withLoraAdapter).
-  std::optional<std::filesystem::path> loraAdapter;
+  struct NamedLoraAdapter final {
+    std::string name;
+    std::filesystem::path directory;
+    std::string fingerprintSha256;
+  };
+  // Loaded Qwen4 QSA PEFT LoRA adapters (withLoraAdapters / withLoraAdapter).
+  // Runtime adapter_id 0 is always base (no LoRA); slot i + 1 is loraAdapters[i].
+  std::vector<NamedLoraAdapter> loraAdapters;
+  // Default runtime adapter_id for bare model requests (0 = base).
+  uint32_t defaultLoraAdapterId = 0;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -115,6 +125,12 @@ inspectModelRoot(const std::filesystem::path &root);
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 // `model` with the PEFT QSA LoRA adapter in `adapter` (model/Qwen4Lora.hpp).
 [[nodiscard]] ModelDescriptor withLoraAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` with named PEFT QSA LoRA adapters and an optional default adapter
+// folder (reused if its canonical path matches a named adapter).
+[[nodiscard]] ModelDescriptor withLoraAdapters(
+    ModelDescriptor model,
+    std::span<const std::pair<std::string, std::filesystem::path>> namedAdapters,
+    const std::optional<std::filesystem::path> &defaultAdapter = std::nullopt);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

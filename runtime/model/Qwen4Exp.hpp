@@ -328,7 +328,8 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
 
 // With a looped layout, its adapter's weights too, from `adapter`.
 [[nodiscard]] Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                                  const QwenTargetFiles &files, Qwen4LoraFiles *lora = nullptr,
+                                                  const QwenTargetFiles &files,
+                                                  std::span<Qwen4LoraFiles> loras = {},
                                                   Qwen4LoopFiles *adapter = nullptr);
 // Its GGUF and checkpoint plans: its weight layers' (weightLayout()), whatever
 // loop an adapter runs over them.

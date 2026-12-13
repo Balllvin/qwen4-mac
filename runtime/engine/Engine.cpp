@@ -136,6 +136,14 @@ void Engine::submit(EngineRequest value) {
     throw std::invalid_argument(
         "image has more patches than the server's pixel cap allows");
   }
+  const uint32_t maxAdapterId =
+      config_.loraAdapterSalts.empty() ? 0u : static_cast<uint32_t>(config_.loraAdapterSalts.size() - 1);
+  if (value.loraAdapterId > maxAdapterId) {
+    throw std::invalid_argument("unknown LoRA adapter id");
+  }
+  if (!config_.loraAdapterSalts.empty()) {
+    value.cacheSalt = mixAdapterCacheSalt(value.cacheSalt, config_.loraAdapterSalts[value.loraAdapterId]);
+  }
   const uint64_t id = value.id;
   // A request the protocol saw end may still be here, finalized, until the
   // next sweepTerminal; its id is free again.
@@ -153,7 +161,10 @@ void Engine::submit(EngineRequest value) {
   requestState.request = std::move(value);
   const Request &stored =
       requests_.emplace(id, std::move(requestState)).first->second;
-  scheduler_.submit({.id = id, .priority = stored.request.priority, .prefillTokens = stored.promptTokens});
+  scheduler_.submit({.id = id,
+                     .priority = stored.request.priority,
+                     .prefillTokens = stored.promptTokens,
+                     .loraAdapterId = stored.request.loraAdapterId});
   ++counters_.submitted;
 }
 
@@ -911,8 +922,9 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
-  // Requests of different cache salts share no block.
-  if (left.request.cacheSalt != right.request.cacheSalt)
+  // Requests of different LoRA adapters or cache salts share no block.
+  if (left.request.loraAdapterId != right.request.loraAdapterId ||
+      left.request.cacheSalt != right.request.cacheSalt)
     return 0;
   const auto a = std::span<const uint32_t>(left.exactTokens).first(left.promptTokens);
   const auto b = std::span<const uint32_t>(right.exactTokens).first(right.promptTokens);

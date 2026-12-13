@@ -455,6 +455,15 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
+  config.nativeLoop.engine.loraAdapterSalts.clear();
+  if (!config.resources.model.loraAdapters.empty()) {
+    config.nativeLoop.engine.loraAdapterSalts.reserve(1 + config.resources.model.loraAdapters.size());
+    config.nativeLoop.engine.loraAdapterSalts.push_back(deriveAdapterCacheSalt("splash-lora-base-v1", ""));
+    for (const auto &adapter : config.resources.model.loraAdapters) {
+      config.nativeLoop.engine.loraAdapterSalts.push_back(
+          deriveAdapterCacheSalt("splash-lora-adapter-v1", adapter.fingerprintSha256));
+    }
+  }
   // Images are admitted up to the server's pixel cap; a model without vision
   // admits none.
   config.nativeLoop.engine.maxImagePatches =

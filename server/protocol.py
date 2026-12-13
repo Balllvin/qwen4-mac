@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 17
+PROTOCOL_VERSION = 18
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -52,7 +52,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -84,7 +84,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 118
+assert _REQUEST.size == 122
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -325,6 +325,8 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # Runtime LoRA adapter slot: 0 = base (no LoRA), 1..N = loaded adapters.
+    lora_adapter_id: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -989,6 +991,7 @@ def _validated_request(
     try:
         _u64(request.seed, "seed")
         _integer(request.cache_salt, 0, (1 << 128) - 1, "cache salt")
+        _u32(request.lora_adapter_id, "lora adapter id")
     except ValueError as error:
         _fail_request(IssueCode.INTEGER_OVERFLOW, str(error), request_id)
     return prompt, scores, sampling, end
@@ -1052,6 +1055,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
             )
         ),
         request.head_tokens,
+        request.lora_adapter_id,
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(

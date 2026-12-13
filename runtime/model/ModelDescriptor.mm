@@ -1078,7 +1078,8 @@ bool ModelDescriptor::valid() const noexcept {
   // A loop adapter's folder exactly with a looped target (withLoopAdapter).
   const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
   if (loopAdapter.has_value() != (qwen4 && qwen4->looped())) return false;
-  if (loraAdapter && !(qwen4 && qwen4->hyperConnected())) return false;
+  if (!loraAdapters.empty() && !(qwen4 && qwen4->hyperConnected())) return false;
+  if (defaultLoraAdapterId > loraAdapters.size()) return false;
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -1183,29 +1184,106 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
   }
 }
 
-ModelDescriptor withLoraAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+namespace {
+
+bool validLoraAdapterName(std::string_view name) noexcept {
+  if (name.empty()) return false;
+  std::string lower(name.size(), '\0');
+  for (size_t i = 0; i < name.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(name[i]);
+    const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    if (i == 0 && !alnum) return false;
+    if (!alnum && c != '_' && c != '-' && c != '.') return false;
+    lower[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+  }
+  return lower != "base";
+}
+
+std::filesystem::path normalizedAdapterPath(const std::filesystem::path &path) {
+  std::error_code ec;
+  const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+  return ec ? std::filesystem::absolute(path) : canonical;
+}
+
+std::pair<std::string, std::string> validateLoraAdapterFolder(const std::filesystem::path &adapter) {
+  std::string manifestDigest;
+  NSDictionary *config = readObject(adapter / kLoraAdapterManifest, "LoRA adapter config", &manifestDigest);
+  id rVal = config[@"r"];
+  id alphaVal = config[@"lora_alpha"];
+  if (![rVal isKindOfClass:[NSNumber class]] || ![alphaVal isKindOfClass:[NSNumber class]])
+    throw std::invalid_argument("LoRA adapter_config.json requires numeric r and lora_alpha");
+  const double rank = [rVal doubleValue];
+  const double alpha = [alphaVal doubleValue];
+  if (!std::isfinite(rank) || rank < 1.0 || rank > double(LORA_MAXIMUM_RANK) || std::floor(rank) != rank ||
+      !std::isfinite(alpha) || alpha <= 0.0) {
+    throw std::invalid_argument("invalid LoRA rank or lora_alpha in adapter_config.json");
+  }
+  id loraBiasVal = config[@"lora_bias"];
+  if ([loraBiasVal isKindOfClass:[NSNumber class]] && [loraBiasVal boolValue])
+    throw std::invalid_argument("LoRA lora_bias=true is not supported");
+  const std::string weightsDigest = fileDigest(adapter / kLoraAdapterWeights, "LoRA adapter weights");
+  return {std::move(manifestDigest), weightsDigest};
+}
+
+} // namespace
+
+ModelDescriptor withLoraAdapters(
+    ModelDescriptor model,
+    std::span<const std::pair<std::string, std::filesystem::path>> namedAdapters,
+    const std::optional<std::filesystem::path> &defaultAdapter) {
   @autoreleasepool {
+    if (namedAdapters.empty() && !defaultAdapter) return model;
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
     if (!target || !target->hyperConnected())
       throw std::invalid_argument("a LoRA adapter runs on a Qwen4 target alone");
-    std::string manifestDigest;
-    NSDictionary *config = readObject(adapter / kLoraAdapterManifest, "LoRA adapter config", &manifestDigest);
-    id rVal = config[@"r"];
-    id alphaVal = config[@"lora_alpha"];
-    if (![rVal isKindOfClass:[NSNumber class]] || ![alphaVal isKindOfClass:[NSNumber class]])
-      throw std::invalid_argument("LoRA adapter_config.json requires numeric r and lora_alpha");
-    const double rank = [rVal doubleValue];
-    const double alpha = [alphaVal doubleValue];
-    if (!std::isfinite(rank) || rank < 1.0 || rank > double(LORA_MAXIMUM_RANK) || std::floor(rank) != rank ||
-        !std::isfinite(alpha) || alpha <= 0.0) {
-      throw std::invalid_argument("invalid LoRA rank or lora_alpha in adapter_config.json");
+
+    std::vector<std::pair<std::string, std::filesystem::path>> entries;
+    entries.reserve(namedAdapters.size() + (defaultAdapter ? 1 : 0));
+    std::vector<std::string> seenNames;
+    for (const auto &[name, directory] : namedAdapters) {
+      if (!validLoraAdapterName(name))
+        throw std::invalid_argument("invalid LoRA adapter name: " + name);
+      if (std::find(seenNames.begin(), seenNames.end(), name) != seenNames.end())
+        throw std::invalid_argument("duplicate LoRA adapter name: " + name);
+      seenNames.push_back(name);
+      entries.emplace_back(name, std::filesystem::absolute(directory));
     }
-    const std::string weightsDigest = fileDigest(adapter / kLoraAdapterWeights, "LoRA adapter weights");
-    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
-    model.loraAdapter = adapter;
+
+    uint32_t defaultId = 0;
+    if (defaultAdapter) {
+      const std::filesystem::path defaultAbs = std::filesystem::absolute(*defaultAdapter);
+      const std::filesystem::path defaultNorm = normalizedAdapterPath(defaultAbs);
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (normalizedAdapterPath(entries[i].second) == defaultNorm) {
+          defaultId = static_cast<uint32_t>(i + 1);
+          break;
+        }
+      }
+      if (!defaultId) {
+        std::string defaultName = "default";
+        while (std::find(seenNames.begin(), seenNames.end(), defaultName) != seenNames.end())
+          defaultName = "_" + defaultName;
+        entries.emplace_back(std::move(defaultName), defaultAbs);
+        defaultId = static_cast<uint32_t>(entries.size());
+      }
+    }
+
+    model.loraAdapters.clear();
+    model.loraAdapters.reserve(entries.size());
+    for (const auto &[name, directory] : entries) {
+      const auto [manifestDigest, weightsDigest] = validateLoraAdapterFolder(directory);
+      const std::string fingerprint = weightDigest(manifestDigest + "\n" + weightsDigest);
+      model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+      model.loraAdapters.push_back({name, directory, fingerprint});
+    }
+    model.defaultLoraAdapterId = defaultId;
     if (!model.valid()) throw std::invalid_argument("the LoRA-adapted model is invalid");
     return model;
   }
+}
+
+ModelDescriptor withLoraAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+  return withLoraAdapters(std::move(model), {}, adapter);
 }
 
 std::vector<FamilyFacts> familyFacts() {

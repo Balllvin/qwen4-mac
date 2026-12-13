@@ -1485,6 +1485,10 @@ def main():
         vocabulary = assembly.vocabulary(model_root)
         args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
         args.lora_adapter = _lora_adapter_folder(args.lora_adapter)
+        args.lora_adapters = tuple(
+            (name, _lora_adapter_folder(adapter))
+            for name, adapter in args.lora_adapters
+        )
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):
@@ -1617,6 +1621,8 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            lora_adapters=args.lora_adapters,
+            default_lora_adapter=args.lora_adapter,
         )
         server.app = app
         server.server_activate()

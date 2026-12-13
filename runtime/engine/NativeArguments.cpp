@@ -103,13 +103,50 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
 // (model::withLoopAdapter), whose refusal is the root's.
-model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter,
-                                    const std::optional<std::filesystem::path> &loraAdapter) {
+void parseLoraAdaptersArg(std::string_view value,
+                          std::vector<std::pair<std::string, std::filesystem::path>> &out) {
+  if (value.empty())
+    throw UsageError("--lora-adapters requires NAME=DIRECTORY[,NAME=DIRECTORY...]");
+  size_t pos = 0;
+  while (pos <= value.size()) {
+    const size_t comma = value.find(',', pos);
+    const std::string_view item =
+        comma == std::string_view::npos ? value.substr(pos) : value.substr(pos, comma - pos);
+    const size_t eq = item.find('=');
+    if (item.empty() || eq == std::string_view::npos || eq == 0 || eq + 1 >= item.size())
+      throw UsageError("--lora-adapters entries must have the form NAME=DIRECTORY");
+    const std::string_view name = item.substr(0, eq);
+    const std::string_view path = item.substr(eq + 1);
+    std::string lower(name.size(), '\0');
+    for (size_t i = 0; i < name.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(name[i]);
+      const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+      if ((i == 0 && !alnum) || (!alnum && c != '_' && c != '-' && c != '.'))
+        throw UsageError("--lora-adapters invalid adapter name: " + std::string(name));
+      lower[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    if (lower == "base")
+      throw UsageError("--lora-adapters cannot register reserved adapter name 'base'");
+    for (const auto &[existing, _] : out) {
+      if (existing == name)
+        throw UsageError("--lora-adapters duplicate adapter name: " + std::string(name));
+    }
+    out.emplace_back(std::string(name), std::filesystem::absolute(std::filesystem::path(path)));
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+}
+
+model::ModelDescriptor inspectModel(
+    const std::filesystem::path &root,
+    const std::optional<std::filesystem::path> &loopAdapter,
+    const std::vector<std::pair<std::string, std::filesystem::path>> &loraAdapters,
+    const std::optional<std::filesystem::path> &loraAdapter) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
     if (loopAdapter) model = model::withLoopAdapter(std::move(model), *loopAdapter);
-    if (loraAdapter) model = model::withLoraAdapter(std::move(model), *loraAdapter);
+    if (!loraAdapters.empty() || loraAdapter)
+      model = model::withLoraAdapters(std::move(model), loraAdapters, loraAdapter);
     return model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
@@ -126,6 +163,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<std::filesystem::path> loraAdapter;
+  std::vector<std::pair<std::string, std::filesystem::path>> loraAdapters;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -225,7 +263,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--lora-adapter") {
+      if (value.empty()) throw UsageError("--lora-adapter requires a directory");
       loraAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--lora-adapters") {
+      parseLoraAdaptersArg(value, loraAdapters);
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -240,7 +281,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter, loraAdapter);
+  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter, loraAdapters, loraAdapter);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);

@@ -223,6 +223,10 @@ class Job:
     requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    # Runtime LoRA adapter slot: 0 = base (no LoRA), 1..N = loaded adapters.
+    lora_adapter_id: int = 0
+    # Model ID to report in responses when adapter-qualified (None -> default).
+    response_model: str | None = None
     latency: RequestLatency | None = None
 
     @property
@@ -1187,6 +1191,7 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=self._thinking_budget(job),
             head_tokens=job.head_tokens,
+            lora_adapter_id=job.lora_adapter_id,
         )
         return engine_runtime.GenerationRequest(
             frame,

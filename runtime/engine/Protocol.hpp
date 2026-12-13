@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 17;
+inline constexpr uint16_t kProtocolVersion = 18;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -140,11 +140,12 @@ validateLimits(const ProtocolLimits &limits);
 //  106 u32 thinking end token count, u32 thinkingBudget.alsoEnds, zero
 //      without a budget
 //  114 u32 headTokens
+//  118 u32 loraAdapterId (0 = base/no-LoRA, 1..N = loaded LoRA adapter)
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the image pixels, the score tokens and the thinking
 // end tokens.
-inline constexpr uint64_t kRequestFixedBytes = 118;
+inline constexpr uint64_t kRequestFixedBytes = 122;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to this many tokens.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
@@ -192,6 +193,8 @@ struct RequestFrame {
   // Only a request that generates inside a thinking block has one; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Runtime LoRA adapter slot: 0 = base (no LoRA), 1..N = loaded adapters.
+  uint32_t loraAdapterId = 0;
 
   bool operator==(const RequestFrame &) const = default;
 };

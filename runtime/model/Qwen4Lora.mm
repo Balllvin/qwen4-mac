@@ -328,13 +328,15 @@ struct Qwen4LoraFiles::Planned final {
 };
 
 Qwen4LoraFiles::Qwen4LoraFiles(metal::MetalBackend &backend, WeightImages &images,
-                               const std::filesystem::path &directory, const Qwen4ExpLayout &layout)
-    : backend_(backend), images_(images), planned_(std::make_shared<Planned>(directory)) {
+                               const std::filesystem::path &directory, const Qwen4ExpLayout &layout,
+                               std::string imagePrefix)
+    : backend_(backend), images_(images), imagePrefix_(std::move(imagePrefix)),
+      planned_(std::make_shared<Planned>(directory)) {
   planned_->image = planImage(planned_->directory, planned_->checkpoint, layout);
 }
 
 WeightFile Qwen4LoraFiles::open() {
-  return loadImage(backend_, images_, "lora/", {planned_, &planned_->image},
+  return loadImage(backend_, images_, imagePrefix_, {planned_, &planned_->image},
                    [planned = planned_] { planned->checkpoint.checkUnchanged(); });
 }
 

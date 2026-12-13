@@ -372,6 +372,7 @@ struct Runtime::Impl {
     ConstraintMode constraint = ConstraintMode::None;
     // RequestFlag bits.
     uint32_t flags = 0;
+    uint32_t loraAdapterId = 0;
     std::optional<uint32_t> pendingToken;
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
@@ -2163,12 +2164,16 @@ struct Runtime::Impl {
                                              .recurrentOut = out.recurrentLayers,
                                              .auxiliaryIn = in.auxiliary,
                                              .auxiliaryOut = out.auxiliary};
-    const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
-    CommandGraph graph;
-    SpilledKvReads reads;
-    static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
-                                              {0, geometry.target.layers}, nullptr));
-    backend.preparePipelines(graph.dispatches());
+    const uint32_t adapterCount = static_cast<uint32_t>(model.descriptor.loraAdapters.size());
+    for (uint32_t adapterId = 0; adapterId <= adapterCount; ++adapterId) {
+      const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr,
+                                         adapterId};
+      CommandGraph graph;
+      SpilledKvReads reads;
+      static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
+                                                {0, geometry.target.layers}, nullptr));
+      backend.preparePipelines(graph.dispatches());
+    }
   }
 
   // Creates the pipelines of the decode steps of `entries` of every class
@@ -2188,13 +2193,16 @@ struct Runtime::Impl {
       targetModel->prepareVerifyLane(lane, history, request);
       items[lane] = {.requestId = entries[lane]->id, .logicalPosition = history, .pageTable = pages};
     }
+    const uint32_t adapterCount = static_cast<uint32_t>(model.descriptor.loraAdapters.size());
     for (const ops::StepRows &step : preparedSteps(static_cast<uint32_t>(entries.size()))) {
-      SpilledKvReads reads;
-      // Never run: its ops add their plans' alternates too.
-      CommandGraph graph;
-      graph.prepareAlternates();
-      encodeTargetDecodeForward(graph, entries, items, step, reads, ownTapes);
-      backend.preparePipelines(graph.dispatches());
+      for (uint32_t adapterId = 0; adapterId <= adapterCount; ++adapterId) {
+        SpilledKvReads reads;
+        // Never run: its ops add their plans' alternates too.
+        CommandGraph graph;
+        graph.prepareAlternates();
+        encodeTargetDecodeForward(graph, entries, items, step, reads, ownTapes, adapterId);
+        backend.preparePipelines(graph.dispatches());
+      }
     }
   }
 
@@ -2463,6 +2471,11 @@ struct Runtime::Impl {
     // Each part's rows of images, which a pass that begins the layers writes.
     std::vector<std::vector<QwenTargetImageRows>> imageRuns;
     imageRuns.reserve(uint64_t{chunks.size()} * kLaneCount);
+    const uint32_t batchLoraAdapterId = lanes ? entries[0]->loraAdapterId : 0;
+    for (uint32_t lane = 1; lane < lanes; ++lane) {
+      if (entries[lane]->loraAdapterId != batchLoraAdapterId)
+        throw std::logic_error("prefill batch mixes LoRA adapters");
+    }
     std::vector<QwenTargetPrefillChunk> modelChunks;
     modelChunks.reserve(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) {
@@ -2471,6 +2484,7 @@ struct Runtime::Impl {
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
       model.buffers = prefillBuffers(*prefillArena, c);
       model.rows = chunk.rows;
+      model.loraAdapterId = batchLoraAdapterId;
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
                       chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
@@ -2967,7 +2981,8 @@ struct Runtime::Impl {
   // step runs, so that no lane's tape overlaps another's.
   void encodeTargetDecodeForward(CommandGraph &graph, std::span<Request *const> entries,
                                  std::span<const ModelBatchItem> items, const ops::StepRows &step,
-                                 SpilledKvReads &reads, bool ownTapes = false) {
+                                 SpilledKvReads &reads, bool ownTapes = false,
+                                 std::optional<uint32_t> overrideLoraAdapterId = std::nullopt) {
     if (entries.empty() || entries.size() > kLaneCount || entries.size() != items.size() ||
         step.lanes != entries.size())
       throw std::invalid_argument("invalid target decode step");
@@ -3003,7 +3018,17 @@ struct Runtime::Impl {
                          .indexTable = tables.index,
                          .auxiliaryIn = states.current(entry.stateLane).auxiliary};
     }
-    const QwenTargetPrefillChunk chunk{buffers, std::span(sequences).first(lanes), step.rows, &decode};
+    uint32_t batchLoraAdapterId = entries[0]->loraAdapterId;
+    if (overrideLoraAdapterId) {
+      batchLoraAdapterId = *overrideLoraAdapterId;
+    } else {
+      for (uint32_t lane = 1; lane < lanes; ++lane) {
+        if (entries[lane]->loraAdapterId != batchLoraAdapterId)
+          throw std::logic_error("decode batch mixes LoRA adapters");
+      }
+    }
+    const QwenTargetPrefillChunk chunk{buffers, std::span(sequences).first(lanes), step.rows, &decode,
+                                       batchLoraAdapterId};
     static_cast<void>(
         targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
   }
@@ -3767,7 +3792,8 @@ StateAdmission Runtime::resume(const ModelRequest &request) {
 }
 
 StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane) {
-  if (!request.id || stateLane >= impl_->geometry.target.lanes || request.prompt.empty()) {
+  if (!request.id || stateLane >= impl_->geometry.target.lanes || request.prompt.empty() ||
+      request.loraAdapterId > impl_->model.descriptor.loraAdapters.size()) {
     throw std::invalid_argument("invalid executor request activation");
   }
   if (impl_->requests.contains(request.id)) {
@@ -3775,6 +3801,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   }
   Impl::Request entry;
   entry.id = request.id;
+  entry.loraAdapterId = request.loraAdapterId;
   entry.promptTokens = static_cast<uint32_t>(request.prompt.size());
   entry.tokens.assign(request.prompt.begin(), request.prompt.end());
   entry.maxNewTokens = request.maxNewTokens;
@@ -4610,10 +4637,15 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::vector<uint32_t> warmupPrompt(rows, 0);
+  const uint32_t warmupAdapterId =
+      impl_->model.descriptor.defaultLoraAdapterId
+          ? impl_->model.descriptor.defaultLoraAdapterId
+          : (impl_->model.descriptor.loraAdapters.empty() ? 0u : 1u);
   ModelRequest request;
   request.id = id;
   request.prompt = warmupPrompt;
   request.maxNewTokens = 16;
+  request.loraAdapterId = warmupAdapterId;
   beginColdRequest(request, 0);
   try {
     WarmupPages pages;
@@ -4773,11 +4805,16 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
   bool stale = false;
   try {
+    const uint32_t warmupAdapterId =
+        impl_->model.descriptor.defaultLoraAdapterId
+            ? impl_->model.descriptor.defaultLoraAdapterId
+            : (impl_->model.descriptor.loraAdapters.empty() ? 0u : 1u);
     for (uint32_t lane = 0; lane < width; ++lane) {
       std::vector<uint32_t> warmupPrompt{lane};
       ModelRequest request;
       request.id = firstId + lane;
       request.prompt = warmupPrompt;
+      request.loraAdapterId = warmupAdapterId;
       // The warmup's cycle and the check's replays, each at most a verify
       // block and its anchor.
       request.maxNewTokens = checking ? (2 + StepCosts::kReplays) * ExecutionLimits::targetVerifyRows : 16;
@@ -4933,6 +4970,10 @@ WarmupStepResult Runtime::prepareDecodeBatch(uint32_t width) {
   request.id = id;
   request.prompt = prompt;
   request.maxNewTokens = 16;
+  request.loraAdapterId =
+      impl_->model.descriptor.defaultLoraAdapterId
+          ? impl_->model.descriptor.defaultLoraAdapterId
+          : (impl_->model.descriptor.loraAdapters.empty() ? 0u : 1u);
   beginColdRequest(request, impl_->geometry.target.lanes - 1);
   try {
     WarmupPages pages;

@@ -206,6 +206,8 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking=False,
+        lora_adapters=(),
+        default_lora_adapter=None,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -240,10 +242,44 @@ class Frontend:
             raise ValueError("announce_served_name needs a served model name")
         # The name generation and scoring responses report.
         self.response_model = names[0] if announce_served_name else model
-        # /v1/models order: the name responses report first, so a client
-        # configured from data[0] (splash <client>) requests the name it gets
-        # back. Every name stays accepted.
-        self.model_names = tuple(dict.fromkeys((self.response_model, model, *names)))
+        # Base model names before any LoRA adapter suffixes.
+        self.base_model_names = tuple(dict.fromkeys((self.response_model, model, *names)))
+        # Multi-LoRA routing table matching C++ ModelDescriptor::withLoraAdapters:
+        # slot 0 = base (no LoRA), slots 1..K = named --lora-adapters in order,
+        # and --lora-adapter either reuses a matching path's slot or appends K+1.
+        self.lora_adapter_ids = {}
+        exposed_suffixes = []
+        resolved_slots = []
+        for idx, (adapter_name, adapter_path) in enumerate(lora_adapters, start=1):
+            self.lora_adapter_ids[adapter_name] = idx
+            exposed_suffixes.append(adapter_name)
+            resolved_slots.append((idx, Path(adapter_path).expanduser().resolve()))
+        default_adapter_id = 0
+        if default_lora_adapter is not None:
+            default_resolved = Path(default_lora_adapter).expanduser().resolve()
+            for slot_id, slot_path in resolved_slots:
+                if slot_path == default_resolved:
+                    default_adapter_id = slot_id
+                    break
+            if default_adapter_id == 0:
+                default_adapter_id = len(resolved_slots) + 1
+        self.default_lora_adapter_id = default_adapter_id
+        self.has_lora_adapters = bool(resolved_slots or default_adapter_id)
+        if self.has_lora_adapters:
+            self.lora_adapter_ids["base"] = 0
+            if "hermes" in self.lora_adapter_ids and "sun" not in self.lora_adapter_ids:
+                self.lora_adapter_ids["sun"] = self.lora_adapter_ids["hermes"]
+                exposed_suffixes.append("sun")
+            self.exposed_lora_suffixes = ("base", *exposed_suffixes)
+            adapter_model_names = tuple(
+                f"{self.response_model}:{suffix}" for suffix in self.exposed_lora_suffixes
+            )
+            self.model_names = tuple(
+                dict.fromkeys((*self.base_model_names, *adapter_model_names))
+            )
+        else:
+            self.exposed_lora_suffixes = ()
+            self.model_names = self.base_model_names
         # The effort the server gives every chat request in place of whatever
         # the request says of reasoning (--reasoning-effort); None where each
         # request's own, or the default below, decides.
@@ -290,18 +326,64 @@ class Frontend:
         # The schema keywords best-effort answers were generated without.
         self.unenforced_keywords = KeywordCounts()
 
+    def _split_adapter_model(self, model):
+        """If `model` is '<known_base>:<suffix>', return (known_base, suffix); else None."""
+        if not isinstance(model, str) or ":" not in model:
+            return None
+        for base in sorted(self.base_model_names, key=len, reverse=True):
+            prefix = base + ":"
+            if model.startswith(prefix):
+                return base, model[len(prefix) :]
+        return None
+
+    def resolve_model(self, body):
+        """Validate `body.get('model')` and return (lora_adapter_id, response_model).
+        Unknown adapter suffixes on a served base model raise 400; unknown models raise 404."""
+        requested = body.get("model")
+        if requested in (None, ""):
+            return self.default_lora_adapter_id, self.response_model
+        if not isinstance(requested, str):
+            raise APIError(404, f"model {requested} not found", "model_not_found")
+        if requested in self.base_model_names:
+            return self.default_lora_adapter_id, self.response_model
+        split = self._split_adapter_model(requested)
+        if split is not None:
+            base, suffix = split
+            if self.has_lora_adapters and suffix in self.lora_adapter_ids:
+                return self.lora_adapter_ids[suffix], f"{self.response_model}:{suffix}"
+            available = (
+                ", ".join(self.exposed_lora_suffixes)
+                if self.has_lora_adapters
+                else "none"
+            )
+            raise APIError(
+                400,
+                f"unknown LoRA adapter {suffix!r} for model {base!r} "
+                f"(available: {available})",
+                "invalid_request_error",
+            )
+        raise APIError(404, f"model {requested} not found", "model_not_found")
+
     def accepts_model(self, model):
         """Whether a request may name `model`: a name the server answers to,
         or none, absent or empty, which means the served model."""
-        return model in (None, "") or (
-            isinstance(model, str) and model in self.model_names
+        if model in (None, ""):
+            return True
+        if not isinstance(model, str):
+            return False
+        if model in self.model_names:
+            return True
+        split = self._split_adapter_model(model)
+        return (
+            split is not None
+            and self.has_lora_adapters
+            and split[1] in self.lora_adapter_ids
         )
 
     def check_model(self, body):
         """Refuse a request whose model is one the server does not answer to
-        (accepts_model)."""
-        if not self.accepts_model(body.get("model")):
-            raise APIError(404, f"model {body['model']} not found", "model_not_found")
+        (resolve_model)."""
+        return self.resolve_model(body)
 
     @property
     def max_context(self):
@@ -506,7 +588,7 @@ class Frontend:
         (request_fields.generation): the prompt generates as given, with no
         chat template, reasoning split, tools or images."""
         with self.preparation(deadline):
-            self.check_model(body)
+            lora_adapter_id, response_model = self.resolve_model(body)
             # A request generates one text and returns only that text.
             for field in ("suffix", "logprobs"):
                 if field in body:
@@ -533,7 +615,13 @@ class Frontend:
                 "max_tokens",
             )
             return self._generation_job(
-                options, prompt_tokens, max_new, deadline, flags
+                options,
+                prompt_tokens,
+                max_new,
+                deadline,
+                flags,
+                lora_adapter_id=lora_adapter_id,
+                response_model=response_model,
             )
 
     def _completion_prompt(self, prompt):
@@ -945,6 +1033,7 @@ class Frontend:
             raise APIError(
                 400, "n, logprobs and top_logprobs are not currently supported"
             )
+        lora_adapter_id, response_model = self.resolve_model(body)
         prompt = self._prepare_prompt(
             body, tool_namespaces, deadline=deadline, without_slot=without_slot
         )
@@ -1048,6 +1137,8 @@ class Frontend:
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
             requested_max_new_tokens=requested,
+            lora_adapter_id=lora_adapter_id,
+            response_model=response_model,
         )
 
     def _call_openings(self, policy, thinking):

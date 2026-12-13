@@ -176,6 +176,7 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     throw std::invalid_argument("invalid Qwen prefill chunk");
   PrefillStep step{graph, chunk.buffers, chunk.sequences, chunk.rows, kv.layers(), spilled};
   step.decode = chunk.decode;
+  step.loraAdapterId = chunk.loraAdapterId;
   if (step.decode && (step.decode->step.lanes != chunk.sequences.size() || step.decode->step.rows != chunk.rows))
     throw std::invalid_argument("a Qwen decode step's lanes or rows do not match its chunk");
   for (size_t index = 0; index < chunk.sequences.size(); ++index) {
@@ -316,13 +317,14 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  const QwenAttentionLora &lora = mixer.loraFor(step.loraAdapterId);
   const uint32_t qOut = (geometry_.attentionGate ? 2u : 1u) * geometry_.attentionWidth;
   const uint32_t kvWidth = geometry_.attentionKvHeads * geometry_.attentionHeadDimension;
   std::array<ops::LoraBatchEntry, 3> qkvLora{};
   size_t qkvLoraCount = 0;
-  if (mixer.lora.q) qkvLora[qkvLoraCount++] = {&*mixer.lora.q, 0};
-  if (mixer.lora.k) qkvLora[qkvLoraCount++] = {&*mixer.lora.k, qOut};
-  if (mixer.lora.v) qkvLora[qkvLoraCount++] = {&*mixer.lora.v, qOut + kvWidth};
+  if (lora.q) qkvLora[qkvLoraCount++] = {&*lora.q, 0};
+  if (lora.k) qkvLora[qkvLoraCount++] = {&*lora.k, qOut};
+  if (lora.v) qkvLora[qkvLoraCount++] = {&*lora.v, qOut + kvWidth};
   if (qkvLoraCount)
     ops::Lora::addBatch(step.graph, b.normalized, b.fullPacked, b.loraScratch,
                         std::span(qkvLora).first(qkvLoraCount), step.rows,
@@ -393,8 +395,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
               .scratch = b.linearScratch, .prepared = hidden},
              mixer.outputProjection, outputPlan);
-  if (mixer.lora.o)
-    ops::Lora::add(step.graph, b.attentionHidden, outRows, b.loraScratch, *mixer.lora.o, step.outputRows(),
+  if (lora.o)
+    ops::Lora::add(step.graph, b.attentionHidden, outRows, b.loraScratch, *lora.o, step.outputRows(),
                    geometry_.attentionWidth, geometry_.hiddenSize, 0);
 }
 

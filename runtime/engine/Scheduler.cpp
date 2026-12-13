@@ -588,9 +588,12 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     return count;
   };
   std::vector<Lane> members{leader};
+  const uint32_t leaderAdapter = leader.request->spec.loraAdapterId;
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
     if (view->request->spec.priority != tier || lanes.size() == config_.limits.lanes)
       break;
+    if (view->request->spec.loraAdapterId != leaderAdapter)
+      continue;
     // A lane that runs in passes joins only a command that does.
     if (groups(*view) && !group)
       continue;
@@ -637,12 +640,14 @@ std::optional<BatchPlan> Scheduler::nextDecode(std::span<const uint64_t> exclude
   });
   const DecodeStage decodeStage = ready.front()->decodeStage;
   const RequestPriority selectedPriority = ready.front()->spec.priority;
+  const uint32_t selectedAdapter = ready.front()->spec.loraAdapterId;
   BatchPlan plan;
   plan.kind = WorkKind::Decode;
   plan.decodeStage = decodeStage;
   for (const Request *request : ready) {
     if (request->spec.priority != selectedPriority ||
-        request->decodeStage != decodeStage)
+        request->decodeStage != decodeStage ||
+        request->spec.loraAdapterId != selectedAdapter)
       continue;
     plan.items.push_back({request->spec.id, 0, 0});
     if (plan.width() == config_.limits.lanes)
@@ -657,10 +662,12 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
     throw std::logic_error("invalid scheduler commit");
   }
   const bool prefill = plan.kind == WorkKind::Prefill;
+  const uint32_t batchAdapter = get(plan.items.front().requestId).spec.loraAdapterId;
   for (const BatchItem &item : plan.items) {
     const Request &request = get(item.requestId);
     const Phase expected = prefill ? Phase::Prefill : Phase::Decode;
     if (request.phase != expected ||
+        request.spec.loraAdapterId != batchAdapter ||
         (prefill && (!item.tokenCount || item.promptOffset != request.promptProcessed)) ||
         (!prefill && (item.tokenCount || item.promptOffset || request.decodeStage != plan.decodeStage))) {
       throw std::logic_error("batch no longer matches scheduler state");

@@ -159,6 +159,38 @@ OPTIONS = {
             "qwen4:adapters/peft",
         ),
     ),
+    "--lora-adapters": values(
+        "--lora-adapters",
+        {
+            "bscode=owner/qwen4-fp8:adapters/peft": (
+                (
+                    "bscode",
+                    serve_options.HubLoraAdapter("owner/qwen4-fp8", "adapters/peft"),
+                ),
+            ),
+            "bscode=owner/qwen4:adapters/bs,hermes=owner/qwen4:adapters/sun": (
+                (
+                    "bscode",
+                    serve_options.HubLoraAdapter("owner/qwen4", "adapters/bs"),
+                ),
+                (
+                    "hermes",
+                    serve_options.HubLoraAdapter("owner/qwen4", "adapters/sun"),
+                ),
+            ),
+        },
+        (
+            "",
+            "bscode",
+            "=owner/qwen4:adapters/bs",
+            "base=owner/qwen4:adapters/bs",
+            "BASE=owner/qwen4:adapters/bs",
+            "bad name=owner/qwen4:adapters/bs",
+            "a=owner/qwen4:adapters/1,a=owner/qwen4:adapters/2",
+            "bscode=owner/qwen4",
+            "bscode=owner/qwen4:../adapters",
+        ),
+    ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},

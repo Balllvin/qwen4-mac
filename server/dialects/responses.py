@@ -577,7 +577,7 @@ def complete(exchange, job, *, conversation):
         job, sequencer.finish(collected.cut, collected.reasoning_open)
     )
     response = response_object(
-        app.response_model,
+        job.response_model or app.response_model,
         job,
         conversation,
         "incomplete" if incomplete else "completed",
@@ -595,7 +595,12 @@ def stream(exchange, job, *, conversation):
     def snapshot(status, items, **fields):
         """The response as it stands (response_object)."""
         return response_object(
-            app.response_model, job, conversation, status, items, **fields
+            job.response_model or app.response_model,
+            job,
+            conversation,
+            status,
+            items,
+            **fields,
         )
 
     output, sequence = [], 0

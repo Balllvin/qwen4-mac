@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -73,7 +74,21 @@ struct QwenAttentionWeights final {
   // The layer's learned sinks, an F32 per query head, of a geometry whose
   // attention adds them (ops::AttentionPlan::sinks); none otherwise.
   metal::MetalBuffer sinks{};
-  QwenAttentionLora lora{};
+  // Indexed by runtime adapter_id: slot 0 is always empty (base/no-LoRA),
+  // slots 1..N hold loaded QSA PEFT LoRA adapters.
+  std::vector<QwenAttentionLora> loras{1};
+
+  [[nodiscard]] const QwenAttentionLora &loraFor(uint32_t adapterId) const {
+    if (adapterId >= loras.size())
+      throw std::out_of_range("LoRA adapter id out of range");
+    return loras[adapterId];
+  }
+  [[nodiscard]] uint32_t maxLoraRank() const noexcept {
+    uint32_t rank = 0;
+    for (const QwenAttentionLora &entry : loras)
+      rank = std::max(rank, entry.maxRank());
+    return rank;
+  }
 };
 
 using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
@@ -386,6 +401,7 @@ struct QwenTargetPrefillChunk final {
   std::span<const QwenTargetPrefillSequence> sequences;
   uint32_t rows = 0;
   const QwenTargetDecodeBuffers *decode = nullptr;
+  uint32_t loraAdapterId = 0;
 };
 
 // The layers [first, end) of a prefill command one of its passes runs
@@ -469,7 +485,7 @@ template <class Mixer> void includeMixer(QwenTargetGeometry &geometry, const Mix
   geometry.include(mixer.inputProjection);
   geometry.include(mixer.outputProjection);
   if constexpr (std::is_same_v<Mixer, QwenAttentionWeights>)
-    geometry.loraRank = std::max(geometry.loraRank, mixer.lora.maxRank());
+    geometry.loraRank = std::max(geometry.loraRank, mixer.maxLoraRank());
 }
 inline void includeMixer(QwenTargetGeometry &geometry, const QwenMixerWeights &mixer) {
   std::visit([&](const auto &kind) { includeMixer(geometry, kind); }, mixer);
@@ -666,6 +682,7 @@ protected:
     std::vector<uint32_t> readRows{};
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
+    uint32_t loraAdapterId = 0;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }

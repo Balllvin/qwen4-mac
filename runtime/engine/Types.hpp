@@ -63,6 +63,52 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
+namespace detail {
+[[nodiscard]] constexpr uint64_t mixCacheWord(uint64_t state, uint64_t value) noexcept {
+  state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6) + (state >> 2);
+  state ^= state >> 30;
+  state *= 0xbf58476d1ce4e5b9ULL;
+  state ^= state >> 27;
+  state *= 0x94d049bb133111ebULL;
+  state ^= state >> 31;
+  return state;
+}
+} // namespace detail
+
+// Derives a 128-bit cache-isolation salt for a LoRA adapter slot from a domain
+// tag and the adapter's SHA-256 fingerprint (empty for base).
+[[nodiscard]] inline CacheSalt deriveAdapterCacheSalt(std::string_view tag,
+                                                      std::string_view fingerprintSha256) noexcept {
+  uint64_t lo = 0x243f6a8885a308d3ULL;
+  uint64_t hi = 0x13198a2e03707344ULL;
+  for (const unsigned char c : tag) {
+    lo = detail::mixCacheWord(lo, uint64_t{c} + 1ULL);
+    hi = detail::mixCacheWord(hi, ~uint64_t{c});
+  }
+  lo = detail::mixCacheWord(lo, 0xffULL);
+  hi = detail::mixCacheWord(hi, 0xaaULL);
+  for (const unsigned char c : fingerprintSha256) {
+    lo = detail::mixCacheWord(lo, uint64_t{c} + 1ULL);
+    hi = detail::mixCacheWord(hi, ~uint64_t{c});
+  }
+  if (!lo && !hi) lo = 1ULL;
+  return {lo, hi};
+}
+
+// Combines a request's user cache_salt with its adapter salt so different
+// adapters never share KV/state blocks while preserving user cache_salt
+// isolation within each adapter.
+[[nodiscard]] constexpr CacheSalt mixAdapterCacheSalt(CacheSalt userSalt,
+                                                      CacheSalt adapterSalt) noexcept {
+  if (adapterSalt == CacheSalt{}) return userSalt;
+  uint64_t lo = detail::mixCacheWord(adapterSalt.lo, userSalt.lo ^ 0x6a09e667f3bcc909ULL);
+  uint64_t hi = detail::mixCacheWord(adapterSalt.hi, userSalt.hi ^ 0xbb67ae8584caa73bULL);
+  lo = detail::mixCacheWord(lo, userSalt.hi);
+  hi = detail::mixCacheWord(hi, userSalt.lo);
+  if (!lo && !hi) lo = 1ULL;
+  return {lo, hi};
+}
+
 struct EngineRequest final {
   uint64_t id = 0;
   RequestPriority priority = RequestPriority::Normal;
@@ -91,11 +137,14 @@ struct EngineRequest final {
   // Set only for a request that generates inside a thinking block.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  // Runtime LoRA adapter slot: 0 = base (no LoRA), 1..N = loaded adapters.
+  uint32_t loraAdapterId = 0;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            loraAdapterId};
   }
 };
 

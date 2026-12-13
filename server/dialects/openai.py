@@ -49,7 +49,7 @@ def _stream_options(body):
 
 def complete(exchange, job, *, chat):
     collected = exchange.collect(job)
-    model = exchange.app.response_model
+    model = job.response_model or exchange.app.response_model
     if not chat:
         exchange.send_json(
             200,
@@ -70,7 +70,7 @@ def complete(exchange, job, *, chat):
 def stream(exchange, job, stream_options, *, chat):
     chunk = partial(
         stream_chunk if chat else text_completion_chunk,
-        exchange.app.response_model,
+        job.response_model or exchange.app.response_model,
         job.public_id,
         job.created_at,
     )
