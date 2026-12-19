@@ -171,3 +171,7 @@ Selected SPEED-Bench coding prompts over HTTP on M5 Pro (from `incoai/splash` 1.
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Upstream Splash](https://github.com/incoai/splash): original Inco AI repository and issue tracker.
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.
+
+## License
+
+Additional license: [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC) ([source](https://github.com/the-shop/mitnc)).
